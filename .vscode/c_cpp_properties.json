@@ -1,16 +1,11 @@
 {
-    "configurations": [
-        {
-            "name": "Mac",
-            "includePath": [
-                "${workspaceFolder}/**",
-                "/opt/homebrew/include/**"
-            ],
-            "defines": [],
-            "cStandard": "gnu17",
-            "cppStandard": "gnu++20",
-            "intelliSenseMode": "macos-clang-arm64"
-        }
-    ],
-    "version": 4
+  "version": 4,
+  "configurations": [
+    {
+      "name": "Linux",
+      "compilerPath": "/usr/bin/clang++",
+      "cppStandard": "c++17",
+      "compileCommands": "${workspaceFolder}/build/debug/compile_commands.json"
+    }
+  ]
 }

@@ -1,7 +1,9 @@
 #pragma once
 
 #include<crc32c/crc32c.h>
-#include<cctype>
+#include "writable_file.h"
+#include <charconv>
+#include <optional>
 #include<cstring>
 #include<fstream>
 #include<string>
@@ -22,7 +24,13 @@ struct Entry {
     uint64_t seq_num = 0;
 };
 
-inline void WriteRecord(std::ofstream& out, uint8_t type, uint64_t seq_num, const std::string& key, const std::string& val){
+enum class SyncMode{
+    NONE,
+    STANDARD,
+    FULL
+};
+
+inline void WriteRecord(WritableFile& out, uint8_t type, uint64_t seq_num, const std::string& key, const std::string& val){
     const uint32_t key_len = static_cast<uint32_t>(key.size());
     const uint32_t val_len = static_cast<uint32_t>(val.size());
     const size_t total_size = 21 + key_len + val_len; //4 byte crc, 1 byte type, 8 byte seq_num, 4 bytes each key_len and val_len;
@@ -40,7 +48,7 @@ inline void WriteRecord(std::ofstream& out, uint8_t type, uint64_t seq_num, cons
     uint32_t crc = crc32c::Crc32c(buf.data()+4, buf.size()-4);
     std::memcpy(buf.data(), &crc, sizeof(crc)); //fill the first 4 bytes of buffer with crc
     
-    out.write(buf.data(), buf.size()); //write once
+    out.WriteAll(buf.data(), buf.size()); //write once
 
 
     //v0
@@ -91,33 +99,78 @@ inline bool ReadRecord(std::ifstream& in, uint8_t& type,uint64_t& seq_num, std::
 class MiniLSM{
     std::map<std::string, Entry> memtable_;
     std::string wal_path_;
-    std::ofstream wal_;
+    WritableFile wal_;
     std::vector<std::string> sstables_;
     uint64_t next_seq_ = 1;
-    static constexpr size_t FLUSH_THRESHOLD = 4;
+    SyncMode sync_mode_;
+    bool write_failed_ = false;
+    std::optional<uint64_t> next_sst_id_ = 0;  // Empty when IDs are exhausted.
+    static constexpr size_t FLUSH_THRESHOLD = 1000;
+
+    void AdvanceSstId(uint64_t id) {
+        if (id == UINT64_MAX) {
+            next_sst_id_.reset();
+        } else {
+            next_sst_id_ = id + 1;
+        }
+    }
+
+    void CheckWritable() const{
+        if(write_failed_){
+            throw std::runtime_error("Database in failed state. Reopen");
+        }
+    }
 
     public:
-    void Put(const std::string& key, const std::string& val){
-        uint64_t seq = next_seq_++;
-        WriteRecord(wal_, 1,seq, key, val);
-        wal_.flush();
 
-        memtable_[key] = {val, false, seq};
-        
-        if(memtable_.size() >= FLUSH_THRESHOLD) Flush();
+    explicit MiniLSM(SyncMode mode = SyncMode::NONE)
+    : sync_mode_(mode) {}
+
+    void Put(const std::string& key, const std::string& val){
+        CheckWritable();
+        uint64_t seq = next_seq_++;
+        try{
+            WriteRecord(wal_, 1,seq, key, val);
+            if(sync_mode_ == SyncMode::FULL){
+                wal_.SyncFile();
+            }
+            memtable_[key] = {val, false, seq};
+        }
+        catch(...){
+            write_failed_ = true;
+            throw;
+        }
+
+        if(memtable_.size() >= FLUSH_THRESHOLD)
+            Flush();
     }
 
     void Delete(const std::string& key){
+        CheckWritable();
         uint64_t seq = next_seq_++;
-        WriteRecord(wal_, 0, seq, key, "");
-        wal_.flush();
 
-        memtable_[key] = {"", true, seq};
+        try{
+            WriteRecord(wal_, 0, seq, key, "");
+            if(sync_mode_ == SyncMode::FULL){
+                wal_.SyncFile();
+            }
+            memtable_[key] = {"", true, seq};
+        }
+        catch(...){
+            write_failed_ = true;
+            throw;
+        }
 
-        if(memtable_.size() >= FLUSH_THRESHOLD) Flush();
+        if(memtable_.size() >= FLUSH_THRESHOLD)
+            Flush();
     }
 
     void Open(const std::string& wal_path){
+        if (wal_.IsOpen() || write_failed_) {
+            throw std::logic_error("Open requires a fresh MiniLSM instance");
+        }
+        // A failed recovery must never leave a writable instance.
+        write_failed_ = true;
         uint64_t max_seq = 0;
         //READ WAL
         wal_path_ = wal_path;
@@ -129,6 +182,10 @@ class MiniLSM{
         std::string val;
 
         std::uintmax_t last_valid_offset = 0;
+
+        if (!in.is_open() && std::filesystem::exists(wal_path_)) {
+            throw std::runtime_error("Cannot read existing WAL: " + wal_path_);
+        }
 
         if(in.is_open()){
 
@@ -148,6 +205,9 @@ class MiniLSM{
                 }
             } 
 
+            if (in.bad()) {
+                throw std::runtime_error("WAL read failed: " + wal_path_);
+            }
             in.close();
 
             if (last_valid_offset < std::filesystem::file_size(wal_path_)) { //if filepath is larger than last_valid_offset, it means that some corupt path is there so truncate it 
@@ -155,28 +215,48 @@ class MiniLSM{
             }
         }
 
-        wal_.open(wal_path_, std::ios::binary | std::ios::app); //Create a new wal log file if not present;
+        wal_.OpenAppend(wal_path_);
+        if (sync_mode_ == SyncMode::FULL) {
+            const auto parent = std::filesystem::path(wal_path_).parent_path();
+            WritableFile::SyncDir(parent.empty() ? "." : parent.string());
+        }
 
-        //READ SSTables sst_0.db, sst_1.db and push them in sstables_
-        sstables_.clear();
-        std::vector<std::pair<int, std::string>> discovered;
+        namespace fs = std::filesystem;
+        std::vector<std::pair<uint64_t, std::string>> discovered;
+        std::vector<fs::path> abandoned;
+        for (const auto& entry : fs::directory_iterator(".")) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("sst_", 0) != 0 || !fs::is_regular_file(entry.symlink_status())) {
+                continue;
+            }
 
-        for (const auto& entry : std::filesystem::directory_iterator(".")) {
-            if (!entry.is_regular_file()) continue;
+            const auto suffix = name.find('.', 4);
+            if (suffix == std::string::npos || suffix == 4) continue;
+            const bool temporary = name.compare(suffix, std::string::npos, ".db.tmp") == 0;
+            if (!temporary && name.compare(suffix, std::string::npos, ".db") != 0) continue;
 
-            std::string name = entry.path().filename().string();
-            if (name.rfind("sst_", 0) == 0 && name.size() > 7 &&
-                name.compare(name.size() - 3, 3, ".db") == 0) {
-                std::string id_str = name.substr(4, name.size() - 7);
-                bool all_digits = std::all_of(id_str.begin(), id_str.end(),
-                                            [](unsigned char c) { return std::isdigit(c); });
-                if (all_digits) {
-                    discovered.emplace_back(std::stoi(id_str), name);
-                }
+            uint64_t id = 0;
+            const char* end = name.data() + suffix;
+            const auto result = std::from_chars(name.data() + 4, end, id);
+            if (result.ptr != end) continue;
+            if (result.ec != std::errc{}) {
+                throw std::overflow_error("SSTable ID out of range: " + name);
+            }
+            if (fs::equivalent(entry.path(), wal_path_)) {
+                throw std::logic_error("WAL conflicts with reserved SSTable name: " + name);
+            }
+            if (temporary) {
+                abandoned.push_back(entry.path());
+            } else {
+                discovered.emplace_back(id, name);
             }
         }
 
+        // The database directory has a single owner. Never publish partial files.
+        for (const auto& path : abandoned) fs::remove(path);
+
         std::sort(discovered.begin(), discovered.end());
+        if (!discovered.empty()) AdvanceSstId(discovered.back().first);
         for (auto& [id, name] : discovered) {
             sstables_.push_back(std::move(name));
         }
@@ -190,6 +270,7 @@ class MiniLSM{
         }
 
         next_seq_ = max_seq + 1;
+        write_failed_ = false;
     }
 
     bool Get(const std::string& key, std::string& val_out){
@@ -228,23 +309,40 @@ class MiniLSM{
     }
 
     void Flush(){
+        CheckWritable();
         if(memtable_.empty())   return;
 
-        const std::string sst_name = "sst_" + std::to_string(sstables_.size()) + ".db";
-        std::ofstream sst(sst_name, std::ios::binary);
+        try{
+            if (!next_sst_id_) throw std::overflow_error("SSTable IDs exhausted");
+            const uint64_t id = *next_sst_id_;
+            const std::string sst_name = "sst_" + std::to_string(id) + ".db";
+            const std::string tmp_sst_name = sst_name + ".tmp";
 
-        for(const auto& [key, entry] : memtable_){
-            WriteRecord(sst, entry.is_deleted ? 0 : 1, entry.seq_num, key, entry.value);
+            WritableFile sst;
+            sst.OpenExclusive(tmp_sst_name);
+
+            for(const auto& [key, entry] : memtable_){
+                WriteRecord(sst, entry.is_deleted ? 0 : 1, entry.seq_num, key, entry.value);
+            }
+            if(sync_mode_ != SyncMode::NONE)
+                sst.SyncFile();
+            sst.Close();
+            WritableFile::RenameNoReplace(tmp_sst_name, sst_name);
+            if(sync_mode_ != SyncMode::NONE)
+                WritableFile::SyncDir(".");
+
+            //Sync SSTable before destroying WAL. Key principle in durability
+            wal_.Truncate();
+            if(sync_mode_ != SyncMode::NONE)
+                wal_.SyncFile();
+
+            sstables_.push_back(sst_name);
+            AdvanceSstId(id);
+            memtable_.clear();
         }
-        sst.flush();
-        sst.close();
-        if(!sst)     
-            throw std::runtime_error("Failed to write SSTable: " + sst_name);
-
-        sstables_.push_back(sst_name);
-        memtable_.clear();
-        
-        wal_.close();
-        wal_.open(wal_path_, std::ios::binary | std::ios::trunc);
+        catch(...){
+            write_failed_ = true;
+            throw;
+        }
     }
 };

@@ -1,0 +1,7 @@
+/build/
+/out/
+*.dSYM/
+/mini_lsm
+/bench
+/sst_*.db
+/*_wal.log

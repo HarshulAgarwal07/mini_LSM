@@ -22,7 +22,17 @@ void PrintStats(const std::string& name, std::vector<double>& latencies_us, doub
               << " | p99: " << std::setw(7) << p99 << " us\n";
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string mode = argc == 1 ? "NONE" : argv[1];
+    if (argc > 2 || (mode != "NONE" && mode != "STANDARD" && mode != "FULL")) {
+        std::cerr << "Usage: bench [NONE|STANDARD|FULL]\n";
+        return 2;
+    }
+    if (!std::filesystem::is_empty(".")) {
+        std::cerr << "Run bench in a fresh empty directory.\n";
+        return 2;
+    }
+    std::cout << "Sync mode " << mode << '\n';
     constexpr int N = 10000;
     std::vector<std::string> keys(N);
     std::string value(100, 'x'); // 100-byte payload
@@ -32,7 +42,8 @@ int main() {
         keys[i] = "key_" + std::to_string(rng());
     }
 
-    MiniLSM db;
+    MiniLSM db(mode == "FULL" ? SyncMode::FULL :
+               mode == "STANDARD" ? SyncMode::STANDARD : SyncMode::NONE);
     db.Open("bench_wal.log");
 
     // 1. fillrandom
@@ -51,8 +62,9 @@ int main() {
     t_start = Clock::now();
     for (int i = 0; i < N; ++i) {
         auto t0 = Clock::now();
-        db.Get(keys[rng() % N], out);
+        const bool found = db.Get(keys[rng() % N], out);
         lat[i] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        if (!found || out != value) throw std::runtime_error("readrandom verification failed");
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readrandom", lat, elapsed);
@@ -61,8 +73,9 @@ int main() {
     t_start = Clock::now();
     for (int i = 0; i < N; ++i) {
         auto t0 = Clock::now();
-        db.Get("missing_" + std::to_string(i), out);
+        const bool found = db.Get("missing_" + std::to_string(i), out);
         lat[i] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        if (found) throw std::runtime_error("readmissing verification failed");
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readmissing", lat, elapsed);

@@ -168,6 +168,133 @@ int main() {
         std::cout << "[PASS] Test 6: Torn tail truncated; subsequent writes survive restart\n";
     }
 
-    std::cout << "All CRC32C integrity tests passed!\n";
+    // --- TEST 7: Flush, reuse the truncated WAL, and recover a tombstone ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("a", "old");
+        db.Put("b", "keep");
+        db.Flush();
+        assert(fs::file_size("test_wal.log") == 0);
+        db.Delete("a");
+        db.Put("c", "new");
+    }
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(!db.Get("a", val));
+        assert(db.Get("b", val) && val == "keep");
+        assert(db.Get("c", val) && val == "new");
+        db.Flush();
+    }
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(!db.Get("a", val));
+        assert(db.Get("c", val) && val == "new");
+        std::cout << "[PASS] Test 7: WAL reuse and tombstone recovery\n";
+    }
+
+    // --- TEST 8: A name collision must preserve the SST and pending WAL ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("a", "pending");
+        const auto wal_size = fs::file_size("test_wal.log");
+        assert(wal_size > 0);
+        {
+            std::ofstream existing("sst_0.db", std::ios::binary);
+            existing << "sentinel";
+        }
+        try {
+            db.Flush();
+            assert(false && "Flush should reject a name collision");
+        } catch (const std::system_error& e) {
+            assert(e.code().value() == EEXIST);
+        }
+        for (int operation = 0; operation < 3; ++operation) {
+            try {
+                if (operation == 0) db.Put("b", "blocked");
+                if (operation == 1) db.Delete("a");
+                if (operation == 2) db.Flush();
+                assert(false && "Failed flush must block further writes");
+            } catch (const std::system_error&) {
+                throw;  // A second filesystem failure is not a sticky rejection.
+            } catch (const std::runtime_error&) {}
+        }
+        assert(fs::file_size("test_wal.log") == wal_size);
+        assert(db.Get("a", val) && val == "pending");
+        std::ifstream existing("sst_0.db", std::ios::binary);
+        std::string bytes;
+        std::getline(existing, bytes);
+        assert(bytes == "sentinel");
+    }
+    fs::remove("sst_0.db");
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("a", val) && val == "pending");
+        assert(!fs::exists("sst_0.db.tmp"));
+        db.Flush();
+        std::cout << "[PASS] Test 8: SST collision preserves pending WAL\n";
+    }
+
+    // Numeric ordering, sparse IDs above INT64_MAX, and exact temp cleanup.
+    CleanTestFiles();
+    {
+        MiniLSM db(SyncMode::STANDARD);
+        db.Open("test_wal.log");
+        db.Put("k", "old");
+        db.Flush();
+        db.Put("k", "new");
+        db.Flush();
+    }
+    fs::rename("sst_0.db", "sst_99.db");
+    fs::rename("sst_1.db", "sst_10000000000000000000.db");
+    std::ofstream("sst_10000000000000000001.db.tmp") << "partial";
+    std::ofstream("sst_12x.db.tmp") << "unrelated";
+    {
+        MiniLSM db(SyncMode::FULL);
+        db.Open("test_wal.log");
+        assert(db.Get("k", val) && val == "new");
+        assert(!fs::exists("sst_10000000000000000001.db.tmp"));
+        assert(fs::exists("sst_12x.db.tmp"));
+        db.Put("another", "value");
+        db.Flush();
+        assert(fs::exists("sst_10000000000000000001.db"));
+        db.Delete("k");
+        db.Flush();
+        assert(fs::exists("sst_10000000000000000002.db"));
+    }
+    fs::remove("sst_12x.db.tmp");
+    std::cout << "[PASS] Test 9: Sparse unsigned IDs and temporary file cleanup\n";
+
+    fs::rename("sst_10000000000000000002.db", "sst_18446744073709551615.db");
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(!db.Get("k", val));
+        db.Put("pending", "keep");
+        try {
+            db.Flush();
+            assert(false && "Exhausted ID space must not wrap");
+        } catch (const std::overflow_error&) {}
+        assert(!fs::exists("sst_0.db"));
+        assert(fs::file_size("test_wal.log") > 0);
+    }
+    fs::rename("sst_18446744073709551615.db", "sst_18446744073709551616.db");
+    {
+        MiniLSM db;
+        try {
+            db.Open("test_wal.log");
+            assert(false && "Out-of-range numeric filename must fail recovery");
+        } catch (const std::overflow_error&) {}
+    }
+    CleanTestFiles();
+    std::cout << "[PASS] Test 10: SST ID exhaustion and overflow\n";
+
+    std::cout << "All integrity tests passed!\n";
     return 0;
 }
