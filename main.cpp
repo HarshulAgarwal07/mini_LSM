@@ -1,0 +1,173 @@
+#include "miniLSM.h"
+#include<iostream>
+#include<cassert>
+#include<fstream>
+#include<filesystem>
+
+//TESTS
+namespace fs = std::filesystem;
+
+void CleanTestFiles() {
+    fs::remove("test_wal.log");
+    for (const auto& entry : fs::directory_iterator(".")) {
+        std::string name = entry.path().filename().string();
+        if (name.rfind("sst_", 0) == 0 && name.size() > 7 &&
+            name.compare(name.size() - 3, 3, ".db") == 0) {
+            fs::remove(entry.path());
+        }
+    }
+}
+
+void FlipByte(const std::string& path, std::streamoff offset, uint8_t mask = 0xFF) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    assert(f.is_open());
+
+    f.seekg(offset);
+    char byte = 0;
+    f.read(&byte, 1);
+    assert(f);
+
+    byte ^= static_cast<char>(mask);
+    f.seekp(offset);
+    f.write(&byte, 1);
+    f.flush();
+}
+
+int main() {
+    std::string val;
+
+    // --- TEST 1: Payload Bit-Flip in WAL ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("k1", "alpha");
+        db.Put("k2", "beta");
+        db.Put("k3", "gamma");
+    }
+    // Corrupt the very last byte of WAL (inside k3's value "gamma")
+    FlipByte("test_wal.log", static_cast<std::streamoff>(fs::file_size("test_wal.log") - 1));
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("k1", val) && val == "alpha");
+        assert(db.Get("k2", val) && val == "beta");
+        assert(!db.Get("k3", val)); // rejected by CRC32C
+        std::cout << "[PASS] Test 1: WAL payload bit-flip rejected\n";
+    }
+
+    // --- TEST 2: Header Bit-Flip (type byte: Put 1 -> Delete 0) ---
+    // Assumes layout: [crc(4) | type(1) | seq(8) | klen(4) | vlen(4) | key | val]
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("k1", "v1"); // 21 + 2 + 2 = 25 bytes (offsets 0..24)
+        db.Put("k1", "v2"); // starts at offset 25; type byte is at 25 + 4 = 29
+    }
+    // Flip bit 0 of record 2's type byte (turns Put=1 into Delete=0)
+    FlipByte("test_wal.log", 29, 0x01);
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        // If CRC didn't cover `type`, record 2 would look like Delete("k1") and return false.
+        // Because CRC covers the header, record 2 is rejected and "v1" survives.
+        assert(db.Get("k1", val) && val == "v1");
+        std::cout << "[PASS] Test 2: WAL header (type) bit-flip rejected\n";
+    }
+
+    // --- TEST 3: Header Bit-Flip (seq_num byte) ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("k1", "v1"); // offsets 0..24
+        db.Put("k2", "v2"); // starts at 25; seq_num starts at 25 + 5 = 30
+        db.Put("k3", "v3");
+    }
+    FlipByte("test_wal.log", 30, 0x01);
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("k1", val) && val == "v1");
+        assert(!db.Get("k2", val)); // CRC catches tampered seq_num
+        assert(!db.Get("k3", val)); // replay stops at corruption boundary
+        std::cout << "[PASS] Test 3: WAL header (seq_num) bit-flip rejected\n";
+    }
+
+    // --- TEST 4: Mid-Record Truncation (Simulated Crash) ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("k1", "one");
+        db.Put("k2", "two");
+        db.Put("k3", "three");
+    }
+    // Chop off the last 3 bytes of k3
+    fs::resize_file("test_wal.log", fs::file_size("test_wal.log") - 3);
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("k1", val) && val == "one");
+        assert(db.Get("k2", val) && val == "two");
+        assert(!db.Get("k3", val));
+        std::cout << "[PASS] Test 4: Truncated WAL tail rejected\n";
+    }
+
+    // --- TEST 5: Bit-Flip Inside an SSTable ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("apple", "red");
+        db.Put("banana", "yellow");
+        db.Flush(); // writes sst_0.db regardless of FLUSH_THRESHOLD
+    }
+    // Corrupt last byte of sst_0.db (inside "banana"'s value)
+    FlipByte("sst_0.db", static_cast<std::streamoff>(fs::file_size("sst_0.db") - 1));
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("apple", val) && val == "red");
+        assert(!db.Get("banana", val)); // corrupted SST record rejected
+        std::cout << "[PASS] Test 5: Corrupted SSTable record rejected\n";
+    }
+
+    // --- TEST 6: Torn-Tail Truncation Survives Subsequent Writes & Restart ---
+    CleanTestFiles();
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("k1", "one");
+        db.Put("k2", "two");
+        db.Put("k3", "three");
+    }
+    // Simulate crash mid-write of k3
+    fs::resize_file("test_wal.log", fs::file_size("test_wal.log") - 3);
+
+    // Restart 1: recovers k1 & k2, truncates torn k3, then appends k4
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("k1", val) && val == "one");
+        assert(db.Get("k2", val) && val == "two");
+        assert(!db.Get("k3", val));
+
+        db.Put("k4", "four");
+    }
+
+    // Restart 2: k4 MUST survive (fails if torn k3 was not truncated!)
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("k1", val) && val == "one");
+        assert(db.Get("k2", val) && val == "two");
+        assert(!db.Get("k3", val));
+        assert(db.Get("k4", val) && val == "four");
+        std::cout << "[PASS] Test 6: Torn tail truncated; subsequent writes survive restart\n";
+    }
+
+    std::cout << "All CRC32C integrity tests passed!\n";
+    return 0;
+}

@@ -1,0 +1,7 @@
+Milestone,Est. Time,Core Deliverables,Key Benchmark / Proof
+1. Production WAL & Crash Recovery,5–7 hrs,"CRC32 checksums, uint64_t seq_num, torn-tail truncation, configurable NO_SYNC / FSYNC modes",Corrupted/truncated WAL tests pass; benchmark durability cost (NO_SYNC vs. FSYNC)
+2. Arena Allocator & SkipList MemTable,6–8 hrs,"Contiguous 4 KB–64 KB Arena allocator, single-threaded SkipList replacing std::map, byte-size flush threshold",Faster fillrandom via reduced malloc overhead; zero leaks under ASan
+"3. Block-Based SSTables, Index & Bloom Filters",8–10 hrs,"4 KB checksummed Data Blocks, sparse Index Block (binary search), block/table Bloom filters, Footer, LRU Block Cache",Massive speedup on readrandom and readmissing (10x–100x over your v0 baseline)
+4. K-Way Merge Iterator & Scan(),6–8 hrs,"Unified Iterator (Seek/Next/Valid) over MemTable + SSTables, min-heap merge by (key ASC, seq DESC), tombstone skipping","Scan(start, end) matches a std::map oracle across mixed writes/overwrites/deletes"
+5. Synchronous Leveled Compaction & MANIFEST,8–10 hrs,"L0 → L1 → LN levels, disjoint key ranges in L1+, K-way merge compaction, bottom-level tombstone GC, atomic MANIFEST",Disk usage stabilizes under heavy overwrites/deletes; crash mid-compaction leaves DB intact
+"6. Fuzzing, Sanitizers & Benchmark Report",4–6 hrs,"100k-op randomized differential fuzzer (std::map oracle), ASan/UBSan clean pass, full BENCHMARKS.md + charts","End-to-end table comparing v0 → M5 across throughput, p50/p99, and W/R/S amplification"
