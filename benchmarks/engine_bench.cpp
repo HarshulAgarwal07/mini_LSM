@@ -5,7 +5,7 @@
 #include <random>
 #include <string>
 #include <vector>
-#include "miniLSM.h"
+#include "minilsm/mini_lsm.h"
 
 using Clock = std::chrono::steady_clock;
 

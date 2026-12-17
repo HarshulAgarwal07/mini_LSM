@@ -3,6 +3,16 @@
 A single-threaded C++17 LSM-tree storage engine for Linux. The executables
 run integrity tests and benchmarks. There is no interactive database shell.
 
+## Project layout
+
+| Directory | Contents |
+|---|---|
+| [include/minilsm/](include/minilsm/) | Header-only engine, file wrapper and standalone Arena |
+| [tests/](tests/) | Engine integrity, file fault injection and Arena tests |
+| [benchmarks/](benchmarks/) | Engine and standalone Arena benchmarks |
+| [docs/](docs/) | [Roadmap](docs/ROADMAP.md), recovery notes and benchmark results |
+| `build/` | Local CMake output and isolated test data |
+
 ## Build and test
 
 In Ubuntu (WSL2), install Git, CMake, Ninja, Clang, and the Clang sanitizer
@@ -31,5 +41,5 @@ done
 ```
 
 Each run needs an empty directory and leaves its database there. See
-[BENCHMARKS.md](BENCHMARKS.md) for workload settings and results.
-See [M1.md](M1.md) for a step-by-step recovery example.
+[BENCHMARKS.md](docs/BENCHMARKS.md) for workload settings and results.
+See [M1.md](docs/M1.md) for a step-by-step recovery example.

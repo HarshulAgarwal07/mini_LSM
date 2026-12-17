@@ -2,16 +2,16 @@ CXX         := clang++
 CXXFLAGS    := -std=c++17 -Wall -Wextra
 BREW_PREFIX := /opt/homebrew
 
-CPPFLAGS    := -I. -I$(BREW_PREFIX)/include
+CPPFLAGS    := -Iinclude -I$(BREW_PREFIX)/include
 LDFLAGS     := -L$(BREW_PREFIX)/lib -Wl,-rpath,$(BREW_PREFIX)/lib
 LDLIBS      := -lcrc32c
 
 DEBUG_FLAGS := -g -O1 -fsanitize=address,undefined
 BENCH_FLAGS := -O3 -DNDEBUG
 
-TEST_SRC    := main.cpp
-BENCH_SRC   := bench.cpp
-HEADERS     := $(wildcard *.h)
+TEST_SRC    := tests/integrity_test.cpp
+BENCH_SRC   := benchmarks/engine_bench.cpp
+HEADERS     := $(wildcard include/minilsm/*.h)
 
 .PHONY: all test bench-run clean
 
@@ -24,11 +24,10 @@ bench: $(BENCH_SRC) $(HEADERS)
 	$(CXX) $(CXXFLAGS) $(BENCH_FLAGS) $(CPPFLAGS) $(BENCH_SRC) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test: mini_lsm
-	./mini_lsm
+	cd "$$(mktemp -d)" && "$(CURDIR)/mini_lsm"
 
 bench-run: bench
-	rm -f sst_*.db bench_wal.log
-	./bench
+	cd "$$(mktemp -d)" && "$(CURDIR)/bench"
 
 clean:
-	rm -f mini_lsm bench sst_*.db *.log
+	rm -f mini_lsm bench

@@ -2,11 +2,11 @@
 
 ## Project Structure
 
-MiniLSM is a single-threaded C++17 storage engine. `miniLSM.h` contains the
+MiniLSM is a single-threaded C++17 storage engine. `include/minilsm/mini_lsm.h` contains the
 record codec, MemTable, write-ahead log (WAL), SSTable handling, and recovery.
-`main.cpp` runs integrity tests. `bench.cpp` measures writes, successful reads,
-and missing-key lookups. Consult `M1.md` for durability plans, `ROADMAP.md` for
-milestones, and `BENCHMARKS.md` for recorded results.
+`tests/integrity_test.cpp` runs integrity tests. `benchmarks/engine_bench.cpp` measures writes, successful reads,
+and missing-key lookups. Consult `docs/M1.md` for durability plans, `docs/ROADMAP.md` for
+milestones, and `docs/BENCHMARKS.md` for recorded results.
 
 ## Build and Test
 
@@ -20,7 +20,7 @@ ctest --preset debug -V
 
 These commands configure Clang with ASan and UBSan, build both executables,
 and run the integrity suite with verbose output. The presets live in the WSL
-copy. For native Windows builds, follow `M1.md`.
+copy. For native Windows builds, follow `docs/M1.md`.
 
 For benchmarks, configure and build Release, then run in a fresh directory:
 
@@ -45,7 +45,7 @@ coverage when changing serialization. Keep the engine single-threaded.
 
 Use CTest to isolate test data. Running the test binary from the repository
 root can delete existing `sst_*.db` files and `test_wal.log`. Add numbered
-`assert` cases in `main.cpp` with descriptive `[PASS]` messages. For recovery
+`assert` cases in `tests/integrity_test.cpp` with descriptive `[PASS]` messages. For recovery
 changes, verify values and tombstones after reopening, appending, and reopening
 again. Run the full sanitizer suite before submitting.
 

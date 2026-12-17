@@ -1,4 +1,4 @@
-#include "miniLSM.h"
+#include "minilsm/mini_lsm.h"
 #include<iostream>
 #include<cassert>
 #include<fstream>
