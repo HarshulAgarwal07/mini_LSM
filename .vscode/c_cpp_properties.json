@@ -4,7 +4,13 @@
     {
       "name": "Linux",
       "compilerPath": "/usr/bin/clang++",
+      "intelliSenseMode": "linux-clang-x64",
       "cppStandard": "c++17",
+      "includePath": [
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/build/crc32c/include",
+        "${workspaceFolder}/build/debug/_deps/google_crc32c-src/include"
+      ],
       "compileCommands": "${workspaceFolder}/build/debug/compile_commands.json"
     }
   ]

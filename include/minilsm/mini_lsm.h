@@ -2,6 +2,7 @@
 
 #include<crc32c/crc32c.h>
 #include "minilsm/writable_file.h"
+#include "minilsm/record_codec.h"
 #include <charconv>
 #include <optional>
 #include<cstring>
@@ -15,9 +16,6 @@
 #include<algorithm>
 #include<iostream>
 
-constexpr uint32_t MAX_KEY_SIZE = 64 * 1024 * 1024; //64MB 
-constexpr uint32_t MAX_VAL_SIZE = 64 * 1024 * 1024;
-
 struct Entry {
     std::string value;
     bool is_deleted = false; // Tombstone flag
@@ -29,72 +27,6 @@ enum class SyncMode{
     STANDARD,
     FULL
 };
-
-inline void WriteRecord(WritableFile& out, uint8_t type, uint64_t seq_num, const std::string& key, const std::string& val){
-    const uint32_t key_len = static_cast<uint32_t>(key.size());
-    const uint32_t val_len = static_cast<uint32_t>(val.size());
-    const size_t total_size = 21 + key_len + val_len; //4 byte crc, 1 byte type, 8 byte seq_num, 4 bytes each key_len and val_len;
-
-    std::string buf;
-    buf.reserve(total_size);
-    buf.append(sizeof(uint32_t), '\0');
-    buf.append(reinterpret_cast<const char*>(&type), sizeof(type));
-    buf.append(reinterpret_cast<const char*>(&seq_num), sizeof(seq_num));
-    buf.append(reinterpret_cast<const char*>(&key_len), sizeof(key_len));
-    buf.append(reinterpret_cast<const char*>(&val_len), sizeof(val_len));
-    buf.append(key);
-    buf.append(val);
-
-    uint32_t crc = crc32c::Crc32c(buf.data()+4, buf.size()-4);
-    std::memcpy(buf.data(), &crc, sizeof(crc)); //fill the first 4 bytes of buffer with crc
-    
-    out.WriteAll(buf.data(), buf.size()); //write once
-
-
-    //v0
-    // out.write(reinterpret_cast<const char*>(&type), sizeof(type)); //write needs const char* so reinterpret_cast needed
-    // out.write(reinterpret_cast<const char*>(&key_len), sizeof(key_len));
-    // out.write(reinterpret_cast<const char*>(&val_len), sizeof(val_len));
-
-    // out.write(key.data(), key_len); //data() fn returns const char* pointer
-    // out.write(val.data(), val_len);
-}
-
-inline bool ReadRecord(std::ifstream& in, uint8_t& type,uint64_t& seq_num, std::string& key, std::string& val){
-    uint32_t key_len = 0;
-    uint32_t val_len = 0;
-    uint32_t stored_crc=0;
-
-    in.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc));
-    in.read(reinterpret_cast<char*>(&type), sizeof(type));
-    in.read(reinterpret_cast<char*>(&seq_num), sizeof(seq_num));
-    in.read(reinterpret_cast<char*>(&key_len), sizeof(key_len));
-    in.read(reinterpret_cast<char*>(&val_len), sizeof(val_len));
-
-    if(!in) return false;
-
-    if(key_len > MAX_KEY_SIZE || val_len > MAX_VAL_SIZE)    return false;
-
-    key.resize(key_len); 
-    val.resize(val_len);
-
-    if(key_len > 0)
-        in.read(key.data(), key_len);
-    if(val_len > 0)
-        in.read(val.data(), val_len);
-
-    if(!in) return false;
-
-    uint32_t computed_crc = 0;
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(&type), sizeof(type));
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(&seq_num), sizeof(seq_num));
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(&key_len), sizeof(key_len));
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(&val_len), sizeof(val_len));
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(key.data()), key.size());
-    computed_crc = crc32c::Extend(computed_crc, reinterpret_cast<const uint8_t*>(val.data()), val.size());
-
-    return computed_crc == stored_crc;
-}
 
 class MiniLSM{
     std::map<std::string, Entry> memtable_;
