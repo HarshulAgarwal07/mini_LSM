@@ -124,14 +124,16 @@ int main() {
         db.Put("banana", "yellow");
         db.Flush(); // writes sst_0.db regardless of FLUSH_THRESHOLD
     }
-    // Corrupt last byte of sst_0.db (inside "banana"'s value)
-    FlipByte("sst_0.db", static_cast<std::streamoff>(fs::file_size("sst_0.db") - 1));
+    // Corrupt the first record's value, leaving the footer and index intact.
+    FlipByte("sst_0.db", 21 + 5);
     {
         MiniLSM db;
         db.Open("test_wal.log");
-        assert(db.Get("apple", val) && val == "red");
-        assert(!db.Get("banana", val)); // corrupted SST record rejected
-        std::cout << "[PASS] Test 5: Corrupted SSTable record rejected\n";
+        try {
+            db.Get("banana", val);
+            assert(false && "A corrupt block must fail even for another key in it");
+        } catch (const std::runtime_error&) {}
+        std::cout << "[PASS] Test 5: Corrupt SSTable block rejected during lookup\n";
     }
 
     // --- TEST 6: Torn-Tail Truncation Survives Subsequent Writes & Restart ---
@@ -294,6 +296,88 @@ int main() {
     }
     CleanTestFiles();
     std::cout << "[PASS] Test 10: SST ID exhaustion and overflow\n";
+
+    // --- TEST 11: Metadata corruption must stop recovery before writes ---
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("key", "one");
+        db.Flush();
+        db.Put("pending", "two");
+    }
+    const auto wal_bytes = fs::file_size("test_wal.log");
+    const auto length = fs::file_size("sst_0.db");
+    const auto footer_start = static_cast<std::streamoff>(length - Footer::FOOTER_SIZE);
+    for (auto pos : {footer_start - 1, footer_start}) {
+        FlipByte("sst_0.db", pos);
+        MiniLSM db;
+        try {
+            db.Open("test_wal.log");
+            assert(false && "Index or footer corruption must fail Open");
+        } catch (const std::runtime_error&) {}
+        try {
+            db.Put("blocked", "write");
+            assert(false && "Failed recovery must disable writes");
+        } catch (const std::runtime_error&) {}
+        assert(fs::file_size("test_wal.log") == wal_bytes && wal_bytes > 0);
+        FlipByte("sst_0.db", pos);
+    }
+    std::cout << "[PASS] Test 11: Corrupt index and footer block recovery and writes\n";
+
+    // --- TEST 12: Never fall back to an older value on a damaged tombstone ---
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("pending", val) && val == "two");
+        db.Delete("key");
+        db.Flush();
+        assert(!db.Get("key", val));
+    }
+    FlipByte("sst_1.db", 4);
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        try {
+            db.Get("key", val);
+            assert(false && "Corruption must propagate instead of returning an older value");
+        } catch (const std::runtime_error&) {}
+    }
+    CleanTestFiles();
+    std::cout << "[PASS] Test 12: Corrupt tombstone cannot resurrect older value\n";
+
+    // --- TEST 13: Sequence recovery must consider every footer and the WAL ---
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        db.Put("b", "first");
+        db.Flush();
+        db.Put("a", std::string(5000, 'x'));
+        db.Flush();
+    }
+    // Swap numeric order for disjoint keys so the highest sequence is in the older file.
+    fs::rename("sst_0.db", "sst_2.db");
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("a", val) && val == std::string(5000, 'x'));
+        db.Put("c", "wal");
+    }
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("c", val) && val == "wal");
+        db.Put("d", "new");
+        db.Flush();
+        assert(SSTableReader("sst_3.db").MaxSeq() == 4);
+    }
+    {
+        MiniLSM db;
+        db.Open("test_wal.log");
+        assert(db.Get("b", val) && val == "first");
+        assert(db.Get("d", val) && val == "new");
+    }
+    CleanTestFiles();
+    std::cout << "[PASS] Test 13: All footer and WAL sequences survive restarts\n";
 
     std::cout << "All integrity tests passed!\n";
     return 0;

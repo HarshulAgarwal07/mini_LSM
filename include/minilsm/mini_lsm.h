@@ -3,6 +3,7 @@
 #include<crc32c/crc32c.h>
 #include "minilsm/writable_file.h"
 #include "minilsm/record_codec.h"
+#include "minilsm/ss_table.h"
 #include <charconv>
 #include <optional>
 #include<cstring>
@@ -32,7 +33,7 @@ class MiniLSM{
     std::map<std::string, Entry> memtable_;
     std::string wal_path_;
     WritableFile wal_;
-    std::vector<std::string> sstables_;
+    std::vector<SSTableReader> sstables_;
     uint64_t next_seq_ = 1;
     SyncMode sync_mode_;
     bool write_failed_ = false;
@@ -190,15 +191,8 @@ class MiniLSM{
         std::sort(discovered.begin(), discovered.end());
         if (!discovered.empty()) AdvanceSstId(discovered.back().first);
         for (auto& [id, name] : discovered) {
-            sstables_.push_back(std::move(name));
-        }
-        
-        //read the last sstable
-        if(!sstables_.empty()){
-            std::ifstream sstables_in(sstables_.back(), std::ios::binary);
-            while(ReadRecord(sstables_in, type, seq, key, val)){
-                max_seq = std::max(max_seq, seq);
-            }
+            sstables_.emplace_back(name);
+            max_seq = std::max(max_seq, sstables_.back().MaxSeq());
         }
 
         next_seq_ = max_seq + 1;
@@ -218,24 +212,12 @@ class MiniLSM{
         }
 
         //Scan in SSTables
-        for(int i=sstables_.size()-1;i>=0;i--){
-            std::ifstream in(sstables_[i], std::ios::binary);
-            
-            uint8_t type;
-            uint64_t record_seq = 0;
-            std::string record_key, record_value;
-            while(ReadRecord(in, type, record_seq, record_key, record_value)){
-                if(record_key == key){
-                    if(type==0) 
-                        return false;
-                    else{
-                        val_out = record_value;
-                        return true;
-                    }
-                }
-                else if(record_key > key)
-                    break;
-            }
+        for(auto it = sstables_.rbegin(); it!=sstables_.rend(); it++){
+            auto result = it->Get(key, val_out);
+            if(result == LookupResult::FOUND)
+                return true;
+            else if(result == LookupResult::DELETED)
+                return false;
         }
         return false;
     }
@@ -253,9 +235,12 @@ class MiniLSM{
             WritableFile sst;
             sst.OpenExclusive(tmp_sst_name);
 
+            SSTableBuilder builder(sst, memtable_.size());
             for(const auto& [key, entry] : memtable_){
-                WriteRecord(sst, entry.is_deleted ? 0 : 1, entry.seq_num, key, entry.value);
+                builder.Add(key, entry.value, entry.seq_num, entry.is_deleted);
             }
+            builder.Finish();
+
             if(sync_mode_ != SyncMode::NONE)
                 sst.SyncFile();
             sst.Close();
@@ -263,12 +248,12 @@ class MiniLSM{
             if(sync_mode_ != SyncMode::NONE)
                 WritableFile::SyncDir(".");
 
-            //Sync SSTable before destroying WAL. Key principle in durability
+            // Validate the new table metadata before discarding the WAL.
+            sstables_.emplace_back(sst_name);
             wal_.Truncate();
             if(sync_mode_ != SyncMode::NONE)
                 wal_.SyncFile();
 
-            sstables_.push_back(sst_name);
             AdvanceSstId(id);
             memtable_.clear();
         }

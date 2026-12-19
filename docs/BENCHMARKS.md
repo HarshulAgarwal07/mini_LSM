@@ -122,3 +122,132 @@ for round in 1 2 3; do
     (cd "$run" && "$bench") || break
 done
 ```
+
+## M3.5C | Indexed SSTables | 2026-12-19
+
+Single-threaded Release build on Intel i5-1135G7, Ubuntu 26.04.1 under
+WSL2, ext4, Clang 21.1.8, C++17 (`-O3 -DNDEBUG`). Each table has a
+4 KiB target data payload per block, CRC32C checksums, a resident sparse
+index and an open file stream. Bloom filters and the block cache are still
+absent. The comparison includes all these changes together.
+
+Same engine workload as M1 (seed 42, 10,000 operations per phase, 100-byte
+values, flush at 1,000 distinct keys). Three fresh processes per mode in
+empty directories. Rotate NONE, STANDARD, FULL by one position each round.
+Each cell is the median of the three run-level measurements. The final
+column divides throughput by the historical M1 median. All nine runs
+verified reads, created ten SSTables and left an empty WAL. Open is
+untimed and the OS page cache remains warm after writes.
+
+| Mode | Workload | ops/s | p50 (us) | p99 (us) | vs M1 |
+|---|---|---:|---:|---:|---:|
+| NONE | fillrandom | 618,560 | 1.0 | 3.1 | 1.49x |
+| NONE | readrandom | 108,226 | 8.5 | 26.0 | 45.72x |
+| NONE | readmissing | 4,690,957 | 0.2 | 0.3 | 7,011.89x |
+| NONE | readinrange | 64,608 | 14.3 | 32.2 | N/A |
+| STANDARD | fillrandom | 137,690 | 1.1 | 4.9 | 1.11x |
+| STANDARD | readrandom | 116,993 | 8.1 | 25.7 | 49.62x |
+| STANDARD | readmissing | 4,685,289 | 0.2 | 0.3 | 6,972.16x |
+| STANDARD | readinrange | 63,596 | 14.4 | 36.2 | N/A |
+| FULL | fillrandom | 731 | 1,319.3 | 2,163.3 | 1.01x |
+| FULL | readrandom | 114,718 | 8.2 | 26.6 | 45.09x |
+| FULL | readmissing | 3,899,856 | 0.2 | 0.4 | 5,838.11x |
+| FULL | readinrange | 66,001 | 14.3 | 33.3 | N/A |
+
+The original `readmissing` probes sort above every stored key. Every index
+can reject them without a data-block read. At this scale the timer and
+string construction contribute to the measured cost.
+
+The new final phase, `readinrange`, probes absent keys inside the global
+key range. Append `/` to each generated key, using the smallest key in
+place of the largest. The suffix sorts before any decimal digit. Probes
+are built outside the timer and may require a candidate block in multiple
+tables. Use this phase as the baseline for Bloom filters. M1 had no such
+phase. Follow the [README](../README.md) benchmark commands for each round.
+
+## M3.6 | Per-table Bloom filters | 2026-12-19
+
+Same M3.5C workload and machine (i5-1135G7, WSL2 Ubuntu, ext4, Clang
+21.1.8, C++17 Release). Three rounds rotating NONE, STANDARD and FULL,
+each process in a fresh directory. Median of three run-level results per
+cell, with throughput relative to the recorded M3.5C median. Seed 42,
+10,000 operations per phase, 100-byte values, 1,000 distinct keys per
+flush. All nine runs passed read verification and ended with ten tables
+and an empty WAL. No application block cache.
+
+Each table stores one checksummed filter with 10 bits/key and seven
+probes. All 90 table footers pointed to 1,255-byte filters immediately
+before their indexes (1,250 bytes of bits, version byte and CRC32C).
+The reader loads each filter once and probes it before index lookup.
+All 40 test groups passed in Debug (ASan/UBSan) and Release.
+
+| Mode | Workload | ops/s | p50 (us) | p99 (us) | vs M3.5C |
+|---|---|---:|---:|---:|---:|
+| NONE | fillrandom | 546,570 | 1.0 | 3.4 | 0.88x |
+| NONE | readrandom | 500,751 | 1.8 | 4.9 | 4.63x |
+| NONE | readmissing | 2,840,694 | 0.3 | 0.5 | 0.61x |
+| NONE | readinrange | 1,860,161 | 0.4 | 2.5 | 28.79x |
+| STANDARD | fillrandom | 142,683 | 1.0 | 3.6 | 1.04x |
+| STANDARD | readrandom | 464,432 | 1.9 | 4.9 | 3.97x |
+| STANDARD | readmissing | 2,750,856 | 0.3 | 0.5 | 0.59x |
+| STANDARD | readinrange | 1,746,474 | 0.4 | 3.1 | 27.46x |
+| FULL | fillrandom | 703 | 1,339.3 | 2,442.0 | 0.96x |
+| FULL | readrandom | 468,822 | 1.9 | 4.6 | 4.09x |
+| FULL | readmissing | 2,848,191 | 0.3 | 0.5 | 0.73x |
+| FULL | readinrange | 1,929,028 | 0.4 | 2.3 | 29.23x |
+
+In-range misses gained 27.46x to 29.23x. Filters can skip candidate
+blocks across multiple tables. Successful reads also benefit when newer
+tables lack the key. Out-of-range misses lost throughput in every mode.
+These probes exceed every table's last key, which the index already
+rejected cheaply. Checking that boundary before hashing is worth testing.
+
+NONE write throughput fell 11.6%. Filter construction and serialization
+add work at flush, but three runs against a historical baseline cannot
+isolate the cost from machine variability.
+
+## M3.6 follow-up | Check the largest key before hashing | 2026-12-19
+
+Same M3.6 laptop and WSL2 setup, Clang 21.1.8 Release, seed 42, 10,000
+operations per phase, 100-byte values, flush at 1,000 distinct keys.
+Three rotating rounds in fresh directories, with verified reads, ten
+SSTables and an empty WAL in all nine runs. Ratios compare median rates
+with the earlier Bloom-first runs. All 40 test groups passed in both
+Debug (ASan/UBSan) and Release.
+
+| Mode | Workload | ops/s | p50 (us) | p99 (us) | vs Bloom first |
+|---|---|---:|---:|---:|---:|
+| NONE | fillrandom | 490,395 | 1.0 | 3.7 | 0.90x |
+| NONE | readrandom | 420,344 | 2.0 | 6.4 | 0.84x |
+| NONE | readmissing | 10,213,566 | 0.1 | 0.1 | 3.60x |
+| NONE | readinrange | 1,418,382 | 0.4 | 3.7 | 0.76x |
+| STANDARD | fillrandom | 123,708 | 1.0 | 5.5 | 0.87x |
+| STANDARD | readrandom | 477,297 | 1.9 | 4.4 | 1.03x |
+| STANDARD | readmissing | 11,618,909 | 0.1 | 0.1 | 4.22x |
+| STANDARD | readinrange | 1,819,403 | 0.4 | 2.4 | 1.04x |
+| FULL | fillrandom | 720 | 1,311.2 | 2,409.4 | 1.02x |
+| FULL | readrandom | 364,013 | 2.3 | 7.8 | 0.78x |
+| FULL | readmissing | 8,904,878 | 0.1 | 0.2 | 3.13x |
+| FULL | readinrange | 1,239,681 | 0.4 | 5.6 | 0.64x |
+
+### Paired comparison
+
+The three-round results varied considerably, even on writes. To isolate
+the read-path change, run 20 pairs in NONE mode, alternating which binary
+runs first. The control omits only the early return for keys above the
+table maximum. Each process uses a fresh directory and the same workload.
+Rates below are medians rounded to the nearest operation per second.
+The ratio is the median of the 20 individual throughput ratios.
+
+| Workload | Bloom first ops/s | Upper bound first ops/s | Paired ratio | Faster pairs |
+|---|---:|---:|---:|---:|
+| fillrandom | 567,873 | 580,534 | 1.029x | 14/20 |
+| readrandom | 502,138 | 507,475 | 1.022x | 14/20 |
+| readmissing | 2,785,852 | 11,430,128 | 4.121x | 20/20 |
+| readinrange | 1,806,846 | 1,785,298 | 0.967x | 8/20 |
+
+The consistent gain was for keys above the maximum of every table.
+The in-range miss ratio suggests a small cost from the extra comparison.
+Successful reads showed no consistent large regression in the paired run.
+The check does not apply to keys below the minimum. At these short
+durations the timer and key construction contribute materially to latency.

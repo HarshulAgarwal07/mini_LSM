@@ -79,5 +79,22 @@ int main(int argc, char** argv) {
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readmissing", lat, elapsed);
+    // 4. Append a non-digit to a stored key below the maximum. Every probe
+    // sorts strictly between two stored keys and cannot match a generated key.
+    const auto [smallest, largest] = std::minmax_element(keys.begin(), keys.end());
+    std::vector<std::string> probes;
+    probes.reserve(N);
+    for (const auto& key : keys) {
+        probes.push_back((key == *largest ? *smallest : key) + "/");
+    }
+    t_start = Clock::now();
+    for (int i = 0; i < N; ++i) {
+        auto t0 = Clock::now();
+        const bool found = db.Get(probes[i], out);
+        lat[i] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        if (found) throw std::runtime_error("readinrange verification failed");
+    }
+    elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
+    PrintStats("readinrange", lat, elapsed);
     return 0;
 }
