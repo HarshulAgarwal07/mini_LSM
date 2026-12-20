@@ -28,6 +28,15 @@ ctest --preset debug -V
 Debug enables ASan and UBSan. Use CTest because the integrity tests delete
 matching database files in their working directory.
 
+## Block cache
+
+Each database shares a 4 MiB LRU cache across its immutable SSTables.
+Pass the byte budget as the second constructor argument, e.g.
+`MiniLSM db(SyncMode::STANDARD, 65536);`. Zero disables caching.
+`db.CacheStats()` returns cumulative hits, misses, evictions and current
+serialized block bytes. The budget excludes container and allocator overhead.
+Oversized blocks bypass the cache. Each numeric SSTable ID must be unique.
+
 ## Benchmark
 
 ```bash
@@ -43,3 +52,6 @@ done
 Each run needs an empty directory and leaves its database there. See
 [BENCHMARKS.md](docs/BENCHMARKS.md) for workload settings and results.
 See [M1.md](docs/M1.md) for a step-by-step recovery example.
+
+The engine benchmark accepts an optional cache size in bytes after the mode,
+e.g. `"$bench" NONE 0` in an empty directory.

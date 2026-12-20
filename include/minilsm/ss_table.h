@@ -1,6 +1,7 @@
 #pragma once
 
 #include "minilsm/data_block.h"
+#include "minilsm/block_cache.h"
 #include "minilsm/writable_file.h"
 #include "minilsm/record_codec.h"
 #include "minilsm/bloom_filter.h"
@@ -308,6 +309,8 @@ public:
 
 class SSTableReader {
 private:
+    BlockCache* cache_ = nullptr; // Owned by MiniLSM, outlives the readers.
+    uint64_t table_id_ = 0;
     std::ifstream file_;
     uint64_t file_size_ = 0;
 
@@ -358,6 +361,12 @@ public:
         if (index_.Empty()) throw std::runtime_error("Empty SSTable index");
     }
 
+    SSTableReader(const std::string& path, uint64_t table_id, BlockCache& cache)
+        : SSTableReader(path) {
+        table_id_ = table_id;
+        cache_ = &cache;
+    }
+
     LookupResult Get(std::string_view key, std::string& value) {
         if(index_.BeyondLastKey(key)){
             return LookupResult::NOT_FOUND;
@@ -377,8 +386,21 @@ public:
             throw std::runtime_error("Invalid SSTable data block handle");
         }
 
+        const BlockCache::Key cache_key{table_id_, handle->offset};
+        const bool cacheable = cache_ && cache_->CanCache(handle->size);
+        if (cacheable) {
+            if (const auto* cached = cache_->Find(cache_key)) {
+                if (cached->EncodedSize() != handle->size) {
+                    throw std::runtime_error("Inconsistent SSTable block size");
+                }
+                return cached->Get(key, value);
+            }
+        }
+
         DataBlockReader block(ReadBlock(*handle));
-        return block.Get(key, value);
+        const auto result = block.Get(key, value);
+        if (cacheable) cache_->Insert(cache_key, std::move(block));
+        return result;
     }
 
     uint64_t MaxSeq() const {

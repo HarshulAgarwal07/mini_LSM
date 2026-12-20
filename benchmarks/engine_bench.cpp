@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <string_view>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -24,8 +26,18 @@ void PrintStats(const std::string& name, std::vector<double>& latencies_us, doub
 
 int main(int argc, char** argv) {
     const std::string mode = argc == 1 ? "NONE" : argv[1];
-    if (argc > 2 || (mode != "NONE" && mode != "STANDARD" && mode != "FULL")) {
-        std::cerr << "Usage: bench [NONE|STANDARD|FULL]\n";
+    std::size_t cache_bytes = BlockCache::DEFAULT_CAPACITY;
+    if (argc == 3) {
+        const std::string_view arg(argv[2]);
+        const auto end = arg.data() + arg.size();
+        const auto parsed = std::from_chars(arg.data(), end, cache_bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            std::cerr << "Invalid cache size in bytes\n";
+            return 2;
+        }
+    }
+    if (argc > 3 || (mode != "NONE" && mode != "STANDARD" && mode != "FULL")) {
+        std::cerr << "Usage: bench [NONE|STANDARD|FULL] [cache_bytes]\n";
         return 2;
     }
     if (!std::filesystem::is_empty(".")) {
@@ -43,7 +55,8 @@ int main(int argc, char** argv) {
     }
 
     MiniLSM db(mode == "FULL" ? SyncMode::FULL :
-               mode == "STANDARD" ? SyncMode::STANDARD : SyncMode::NONE);
+               mode == "STANDARD" ? SyncMode::STANDARD : SyncMode::NONE, cache_bytes);
+    std::cout << "Cache bytes " << cache_bytes << '\n';
     db.Open("bench_wal.log");
 
     // 1. fillrandom
@@ -57,6 +70,16 @@ int main(int argc, char** argv) {
     double elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("fillrandom", lat, elapsed);
 
+    auto previous = db.CacheStats();
+    auto report_cache = [&] {
+        const auto stats = db.CacheStats();
+        std::cout << "  hits " << stats.hits - previous.hits
+                  << " misses " << stats.misses - previous.misses
+                  << " evictions " << stats.evictions - previous.evictions
+                  << " bytes " << stats.bytes << '\n';
+        previous = stats;
+    };
+
     // 2. readrandom (existing keys)
     std::string out;
     t_start = Clock::now();
@@ -68,6 +91,7 @@ int main(int argc, char** argv) {
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readrandom", lat, elapsed);
+    report_cache();
 
     // 3. readmissing (keys not in DB)
     t_start = Clock::now();
@@ -79,6 +103,7 @@ int main(int argc, char** argv) {
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readmissing", lat, elapsed);
+    report_cache();
     // 4. Append a non-digit to a stored key below the maximum. Every probe
     // sorts strictly between two stored keys and cannot match a generated key.
     const auto [smallest, largest] = std::minmax_element(keys.begin(), keys.end());
@@ -96,5 +121,19 @@ int main(int argc, char** argv) {
     }
     elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
     PrintStats("readinrange", lat, elapsed);
+    report_cache();
+
+    // 5. Repeated lookups of eight keys from the newest table.
+    t_start = Clock::now();
+    for (int i = 0; i < N; ++i) {
+        const auto& key = keys[N - 1 - i % 8];
+        const auto t0 = Clock::now();
+        const bool found = db.Get(key, out);
+        lat[i] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        if (!found || out != value) throw std::runtime_error("readhot verification failed");
+    }
+    elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
+    PrintStats("readhot", lat, elapsed);
+    report_cache();
     return 0;
 }

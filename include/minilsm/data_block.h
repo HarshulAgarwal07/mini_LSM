@@ -79,6 +79,10 @@ public:
         data_ = std::move(block);
     }
 
+    std::size_t EncodedSize() const {
+        return data_.size() + sizeof(uint32_t);
+    }
+
     LookupResult Get(
         std::string_view target,
         std::string& value

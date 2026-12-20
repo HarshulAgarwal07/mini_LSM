@@ -251,3 +251,42 @@ The in-range miss ratio suggests a small cost from the extra comparison.
 Successful reads showed no consistent large regression in the paired run.
 The check does not apply to keys below the minimum. At these short
 durations the timer and key construction contribute materially to latency.
+
+## M3.7 | LRU block cache | 2026-12-20
+
+Single-threaded Clang 21 Release, Intel i5-1135G7, Ubuntu WSL2, ext4.
+Use the engine benchmark with sync NONE, 1,000 distinct keys per flush,
+seed 42, 10,000 operations per phase and 100-byte values. Run 15 rounds
+rotating the order of 0, 65536 and 4194304 cache bytes. Each process uses
+a fresh directory. All 45 runs verified reads, ten SSTables and empty WAL.
+Rates and batch-level counters are medians per configuration. Latencies
+are medians of per-run operation percentiles. Ratios compare median rates
+to the disabled cache in this same experiment.
+
+| Phase | Budget | ops/s | p50 (us) | p99 (us) | Block hit rate | Evictions | vs off |
+|---|---|---:|---:|---:|---:|---:|---:|
+| readhot | Off | 532,455 | 1.6 | 3.1 | N/A | 0 | 1.00x |
+| readhot | 64 KiB | 1,771,898 | 0.5 | 1.1 | 99.95% | 5 | 3.33x |
+| readhot | 4 MiB | 1,866,323 | 0.5 | 0.7 | 100.00% | 0 | 3.51x |
+| readinrange | Off | 1,504,987 | 0.4 | 3.8 | N/A | 0 | 1.00x |
+| readinrange | 64 KiB | 1,334,364 | 0.4 | 4.4 | 5.33% | 835 | 0.89x |
+| readinrange | 4 MiB | 2,029,615 | 0.4 | 1.4 | 100.00% | 0 | 1.35x |
+| readmissing | Off | 10,360,407 | 0.1 | 0.1 | N/A | 0 | 1.00x |
+| readmissing | 64 KiB | 10,023,796 | 0.1 | 0.1 | N/A | 0 | 0.97x |
+| readmissing | 4 MiB | 9,872,487 | 0.1 | 0.1 | N/A | 0 | 0.95x |
+| readrandom | Off | 432,107 | 2.0 | 5.7 | N/A | 0 | 1.00x |
+| readrandom | 64 KiB | 369,563 | 2.4 | 6.7 | 5.06% | 9,901 | 0.86x |
+| readrandom | 4 MiB | 1,031,778 | 0.7 | 5.2 | 96.74% | 0 | 2.39x |
+
+Execution order is fillrandom, readrandom, readmissing, readinrange and
+readhot. The application cache starts empty, persists between phases and
+counts only cacheable block probes after index and Bloom checks. One Get
+can make several probes. The OS page cache stays warm. The hot phase cycles
+through eight keys from the newest table. Out-of-range misses bypass the
+cache entirely, so timing differences on that phase are inconclusive.
+
+The 4 MiB cache held all 340 data blocks (1,348,735 serialized bytes).
+The 64 KiB cache evicted 9,901 blocks during random reads and reduced
+throughput by 14%, but retained the small hot set. Gains therefore depend
+on locality and how much of the working set fits. The budget counts
+encoded bytes, excluding list nodes, hash buckets and allocator overhead.

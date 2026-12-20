@@ -220,9 +220,12 @@ void TestReaderErrors() {
     write(damaged);
     std::string result;
     {
-        SSTableReader reader(path);
+        BlockCache cache(4096);
+        SSTableReader reader(path, 1, cache);
         assert(reader.Get("b", result) == LookupResult::FOUND && result == "second");
         ExpectError([&] { reader.Get("a", result); });
+        ExpectError([&] { reader.Get("a", result); });
+        assert(cache.GetStats().misses == 3 && cache.GetStats().bytes == second.size());
     }
     std::filesystem::remove(path);
 

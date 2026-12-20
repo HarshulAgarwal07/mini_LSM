@@ -4,6 +4,7 @@
 #include "minilsm/writable_file.h"
 #include "minilsm/record_codec.h"
 #include "minilsm/ss_table.h"
+#include "minilsm/block_cache.h"
 #include <charconv>
 #include <optional>
 #include<cstring>
@@ -33,6 +34,7 @@ class MiniLSM{
     std::map<std::string, Entry> memtable_;
     std::string wal_path_;
     WritableFile wal_;
+    BlockCache block_cache_;
     std::vector<SSTableReader> sstables_;
     uint64_t next_seq_ = 1;
     SyncMode sync_mode_;
@@ -56,8 +58,11 @@ class MiniLSM{
 
     public:
 
-    explicit MiniLSM(SyncMode mode = SyncMode::NONE)
-    : sync_mode_(mode) {}
+    explicit MiniLSM(SyncMode mode = SyncMode::NONE,
+                     std::size_t cache_bytes = BlockCache::DEFAULT_CAPACITY)
+        : block_cache_(cache_bytes), sync_mode_(mode) {}
+
+    BlockCache::Stats CacheStats() const { return block_cache_.GetStats(); }
 
     void Put(const std::string& key, const std::string& val){
         CheckWritable();
@@ -190,8 +195,12 @@ class MiniLSM{
 
         std::sort(discovered.begin(), discovered.end());
         if (!discovered.empty()) AdvanceSstId(discovered.back().first);
-        for (auto& [id, name] : discovered) {
-            sstables_.emplace_back(name);
+        std::optional<uint64_t> previous_id;
+        for (const auto& [id, name] : discovered) {
+            // Different filenames such as sst_1.db and sst_01.db can parse to one ID.
+            if (previous_id == id) throw std::runtime_error("Duplicate SSTable ID");
+            previous_id = id;
+            sstables_.emplace_back(name, id, block_cache_);
             max_seq = std::max(max_seq, sstables_.back().MaxSeq());
         }
 
@@ -249,7 +258,7 @@ class MiniLSM{
                 WritableFile::SyncDir(".");
 
             // Validate the new table metadata before discarding the WAL.
-            sstables_.emplace_back(sst_name);
+            sstables_.emplace_back(sst_name, id, block_cache_);
             wal_.Truncate();
             if(sync_mode_ != SyncMode::NONE)
                 wal_.SyncFile();
