@@ -2,6 +2,8 @@
 
 #include<crc32c/crc32c.h>
 #include "minilsm/record_codec.h"
+#include "minilsm/iterator.h"
+#include <cassert>
 #include <string_view>
 #include <cstring>
 #include <utility>
@@ -105,5 +107,71 @@ public:
             }
         }
         return LookupResult::NOT_FOUND;
+    }
+
+    std::string_view Payload() const{
+        return data_;
+    }
+};
+
+class DataBlockIterator final : public Iterator {
+private:
+    std::string_view payload_;
+    std::string_view remaining_;
+
+    std::string_view key_;
+    std::string_view value_;
+
+    uint64_t seq_num_ = 0;
+    uint8_t type_ = 0;
+
+    bool valid_ = false;
+
+    void DecodeNext(){
+        valid_ = false;
+        valid_ = DecodeRecord(remaining_, type_, seq_num_, key_, value_);
+    }
+
+public:
+    explicit DataBlockIterator(const DataBlockReader& reader):
+    payload_(reader.Payload()), remaining_(payload_) {}
+
+    DataBlockIterator(DataBlockReader&&) = delete;
+
+    void Seek(const std::string& target) override{
+        remaining_ = payload_;
+        do{
+            DecodeNext();
+        }
+        while(Valid() && key_ < target);
+    }
+
+    void Next() override{
+        assert(Valid());
+        DecodeNext();
+    }
+
+    bool Valid() const override{
+        return valid_;
+    }
+
+    std::string_view Key() const override{
+        assert(Valid());
+        return key_;
+    }
+
+    std::string_view Value() const override{
+        assert(Valid());
+        return value_;
+    }
+
+    uint64_t SeqNum() const override{
+        assert(Valid());
+        return seq_num_;
+    }
+
+    bool IsDeleted() const override{
+        assert(Valid());
+        return type_ == 0;
     }
 };

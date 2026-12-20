@@ -55,3 +55,20 @@ See [M1.md](docs/M1.md) for a step-by-step recovery example.
 
 The engine benchmark accepts an optional cache size in bytes after the mode,
 e.g. `"$bench" NONE 0` in an empty directory.
+
+## Range scans
+
+`db.Scan(start, end)` returns an owning vector of live key-value pairs in
+ascending key order over `[start, end)`. Equal or reversed bounds return an
+empty vector. Scans bypass the point cache. Results occupy memory proportional
+to the returned data.
+
+After the Release build, run the verified range workloads in fresh directories.
+
+```bash
+scan="$PWD/build/release/scan_bench"
+for layout in distinct single overlap; do
+    run=$(mktemp -d) || break
+    (cd "$run" && "$scan" "$layout") || break
+done
+```

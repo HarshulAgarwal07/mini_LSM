@@ -1,10 +1,15 @@
 #pragma once
 
 #include<crc32c/crc32c.h>
+#include "minilsm/entry.h"
 #include "minilsm/writable_file.h"
 #include "minilsm/record_codec.h"
 #include "minilsm/ss_table.h"
 #include "minilsm/block_cache.h"
+#include "minilsm/memtable_iterator.h"
+#include "minilsm/merging_iterator.h"
+#include <memory>
+#include <utility>
 #include <charconv>
 #include <optional>
 #include<cstring>
@@ -17,12 +22,6 @@
 #include<filesystem>
 #include<algorithm>
 #include<iostream>
-
-struct Entry {
-    std::string value;
-    bool is_deleted = false; // Tombstone flag
-    uint64_t seq_num = 0;
-};
 
 enum class SyncMode{
     NONE,
@@ -230,6 +229,41 @@ class MiniLSM{
         }
         return false;
     }
+
+    std::vector<std::pair<std::string, std::string>>
+Scan(const std::string& start,
+     const std::string& end) {
+
+    std::vector<std::pair<std::string, std::string>> result;
+
+    if(start >= end) 
+        return result;
+
+    std::vector<std::unique_ptr<Iterator>> children;
+    children.reserve(sstables_.size() + 1);
+
+    children.push_back(std::make_unique<MemTableIterator>(memtable_));
+    for(auto it = sstables_.rbegin(); it != sstables_.rend(); it++){
+        children.push_back(std::make_unique<SSTableIterator>(*it));
+    }
+
+    MergingIterator merged(std::move(children));
+    merged.Seek(start);
+
+    while(merged.Valid() && merged.Key() < end){
+        std::string current_key(merged.Key());
+        if(!merged.IsDeleted()){
+            result.emplace_back(current_key, merged.Value());
+        }
+        merged.Next();
+    
+        while(merged.Valid() && current_key == merged.Key()){
+            merged.Next();
+        }
+    }
+
+    return result;
+}
 
     void Flush(){
         CheckWritable();

@@ -290,3 +290,63 @@ The 64 KiB cache evicted 9,901 blocks during random reads and reduced
 throughput by 14%, but retained the small hot set. Gains therefore depend
 on locality and how much of the working set fits. The budget counts
 encoded bytes, excluding list nodes, hash buckets and allocator overhead.
+
+## M4.6 | Range scans | 2026-12-20
+
+Clang 21.1.8 Release (`-O3 -DNDEBUG`), Intel i5-1135G7, Ubuntu WSL2,
+ext4, single thread, sync NONE, 1,000 distinct keys per flush, 100-byte
+live values, default 4 MiB point cache. All inputs were flushed and the
+WAL was empty. Scans bypassed the application cache. The Linux page cache
+was warm. These timings measure in-memory and buffered file work together.
+
+- **distinct** shuffles 10,000 unique keys across ten SSTables.
+- **single** stores one generation of 1,000 keys with 20% tombstones.
+- **overlap** writes ten generations of those 1,000 keys, rotating the
+  deleted fifth each generation. The latest state matches single exactly.
+
+Width counts consecutive key positions in the half-open interval, including
+deleted keys. Each width uses seed 42 for random starts and ten untimed
+warmups. Full-width scans always start at the first key. All results were
+checked for order, values and count outside the timer. Timing covers the
+Scan call through return of the owning vector, excluding result destruction.
+Rates use summed call time. The table reports medians of nine process rates
+and per-process latency percentiles. Scans and mean rows are per run.
+
+| Layout | Width | Scans | Mean rows | Scans/s | Live rows/s | p50 us | p99 us |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| distinct | 1 | 2,000 | 1.00 | 61,052 | 61,052 | 15.42 | 33.92 |
+| distinct | 10 | 2,000 | 10.00 | 56,296 | 562,962 | 16.67 | 34.94 |
+| distinct | 100 | 2,000 | 100.00 | 29,505 | 2,950,492 | 32.00 | 72.87 |
+| distinct | 1,000 | 300 | 1000.00 | 4,634 | 4,634,209 | 203.87 | 390.57 |
+| distinct | 10,000 | 300 | 10000.00 | 411 | 4,113,472 | 2,280.84 | 3,812.79 |
+| single | 1 | 2,000 | 0.81 | 575,442 | 465,820 | 1.63 | 3.28 |
+| single | 10 | 2,000 | 8.00 | 390,349 | 3,122,791 | 2.17 | 4.48 |
+| single | 100 | 2,000 | 80.00 | 81,120 | 6,489,627 | 11.51 | 26.40 |
+| single | 1,000 | 300 | 800.00 | 8,881 | 7,104,998 | 103.85 | 238.64 |
+| overlap | 1 | 2,000 | 0.81 | 52,353 | 42,380 | 17.86 | 49.36 |
+| overlap | 10 | 2,000 | 8.00 | 33,194 | 265,549 | 25.13 | 66.96 |
+| overlap | 100 | 2,000 | 80.00 | 7,064 | 565,081 | 136.85 | 240.71 |
+| overlap | 1,000 | 300 | 800.00 | 762 | 609,864 | 1,263.24 | 2,088.89 |
+
+The 1,000-key range in single and overlap returns the same 800 rows.
+Median p50 increased from 103.85 to 1,263.24 us (12.2x). Overlap traverses
+10,000 physical records and merges ten sources. This measures their combined
+cost. Use this pair as a baseline for M5. For distinct keys, widening the
+range from one to ten keys added only 1.25 us to p50 as the scan shared
+the initial seeks across more records.
+
+Reproduce all 27 runs from the project root after the Release build.
+Each invocation prints CSV and leaves the database in its temporary directory.
+
+```bash
+bench="$PWD/build/release/scan_bench"
+modes=(distinct single overlap)
+for r in {0..8}; do
+    for j in {0..2}; do
+        mode=${modes[(r+j)%3]}
+        run=$(mktemp -d) || break 2
+        echo "round=$r mode=$mode"
+        (cd "$run" && "$bench" "$mode") || break 2
+    done
+done
+```

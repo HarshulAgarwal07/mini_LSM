@@ -43,16 +43,23 @@ public:
         entries_.push_back({last_key, {offset, size}});
     }
 
-    std::optional<BlockHandle> Find(
-        std::string_view target
-    ) const {
-        auto it = std::lower_bound(entries_.begin(), entries_.end(), target, [](const IndexEntry& entry, std::string_view key) {
-        return entry.last_key < key;
-    });
-        if(it == entries_.end())
-            return std::nullopt;
+    std::size_t LowerBound(std::string_view target) const {
+        const auto it = std::lower_bound(
+            entries_.begin(), entries_.end(), target,
+            [](const IndexEntry& entry, std::string_view key) {
+                return entry.last_key < key;
+            });
+        return static_cast<std::size_t>(it - entries_.begin());
+    }
 
-        return it->handle;
+    const BlockHandle& HandleAt(std::size_t position) const {
+        return entries_.at(position).handle;
+    }
+
+    std::optional<BlockHandle> Find(std::string_view target) const {
+        const auto position = LowerBound(target);
+        if (position == Size()) return std::nullopt;
+        return HandleAt(position);
     }
 
     // Native-endian count, repeated (key length, key, offset, size), then CRC32C.
@@ -340,6 +347,17 @@ private:
         return buffer;
     }
 
+    void ValidateDataHandle(const BlockHandle& handle) const {
+        // A data block must end before the first metadata region.
+        const auto data_end = footer_.filter_handle.size == 0
+                            ? footer_.index_handle.offset : footer_.filter_handle.offset;
+        constexpr uint64_t MIN_BLOCK_SIZE = 21 + sizeof(uint32_t);
+        if (handle.size < MIN_BLOCK_SIZE || handle.offset > data_end ||
+            handle.size > data_end - handle.offset) {
+            throw std::runtime_error("Invalid SSTable data block handle");
+        }
+    }
+
 public:
     explicit SSTableReader(const std::string& path)
         : file_(path, std::ios::binary | std::ios::ate) {
@@ -367,6 +385,16 @@ public:
         cache_ = &cache;
     }
 
+    const SparseIndex& Index() const {
+        return index_;
+    }
+
+    DataBlockReader ReadDataBlock(std::size_t position) {
+        const auto& handle = index_.HandleAt(position);
+        ValidateDataHandle(handle);
+        return DataBlockReader(ReadBlock(handle));
+    }
+
     LookupResult Get(std::string_view key, std::string& value) {
         if(index_.BeyondLastKey(key)){
             return LookupResult::NOT_FOUND;
@@ -377,14 +405,7 @@ public:
         const auto handle = index_.Find(key);
         if (!handle) return LookupResult::NOT_FOUND;
 
-        // A data block must end before the first metadata region.
-        const auto data_end = footer_.filter_handle.size == 0
-                            ? footer_.index_handle.offset : footer_.filter_handle.offset;
-        constexpr uint64_t MIN_BLOCK_SIZE = 21 + sizeof(uint32_t);
-        if (handle->size < MIN_BLOCK_SIZE || handle->offset > data_end ||
-            handle->size > data_end - handle->offset) {
-            throw std::runtime_error("Invalid SSTable data block handle");
-        }
+        ValidateDataHandle(*handle);
 
         const BlockCache::Key cache_key{table_id_, handle->offset};
         const bool cacheable = cache_ && cache_->CanCache(handle->size);
@@ -407,4 +428,83 @@ public:
         return footer_.max_seq;
     }
 };
+
+
+class SSTableIterator final : public Iterator {
+private:
+    SSTableReader& reader_;
+
+    std::size_t block_index_ = 0;
+
+    std::optional<DataBlockReader> block_;
+    std::optional<DataBlockIterator> block_iter_;
+
+    void LoadBlock(std::size_t position){
+        block_iter_.reset();
+        block_.reset();
+
+        block_index_ = position;
+        if(position >= reader_.Index().Size())
+            return;
+        
+        block_.emplace(reader_.ReadDataBlock(position));
+        block_iter_.emplace(*block_);
+    }
+
+public:
+    explicit SSTableIterator(SSTableReader& reader): 
+    reader_(reader){}
+
+    SSTableIterator(const SSTableIterator&) = delete;
+    SSTableIterator& operator=(const SSTableIterator&) = delete;
+
+    SSTableIterator(SSTableIterator&&) = delete;
+    SSTableIterator& operator=(SSTableIterator&&) = delete;
+
+    void Seek(const std::string& target) override{
+        LoadBlock(reader_.Index().LowerBound(target));
+        if(block_iter_){
+            block_iter_->Seek(target);
+        }
+    }
+
+    void Next() override{
+        assert(Valid());
+        block_iter_->Next();
+        if(block_iter_->Valid()){
+            return;
+        }
+
+        LoadBlock(block_index_ + 1);
+        if(block_iter_){
+            block_iter_->Seek("");
+        }
+    }
+
+    bool Valid() const override{
+        return block_iter_ && block_iter_->Valid();
+    }
+
+    std::string_view Key() const override{
+        assert(Valid());
+        return block_iter_->Key();
+    }
+
+    std::string_view Value() const override{
+        assert(Valid());
+        return block_iter_->Value();
+    }
+
+    uint64_t SeqNum() const override{
+        assert(Valid());
+        return block_iter_->SeqNum();
+    }
+
+    bool IsDeleted() const override{
+        assert(Valid());
+        return block_iter_->IsDeleted();
+    }
+};
+
+
 
