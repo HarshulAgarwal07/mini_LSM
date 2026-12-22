@@ -82,6 +82,7 @@ void TestDatabase() {
     }
     std::filesystem::remove("sst_01.db");
     std::filesystem::remove(wal);
+    std::filesystem::remove("MANIFEST");
     for (int i = 0; i < 3; ++i) std::filesystem::remove("sst_" + std::to_string(i) + ".db");
     std::filesystem::current_path(original);
     std::filesystem::remove(dir);

@@ -1,7 +1,22 @@
-Milestone,Est. Time,Core Deliverables,Key Benchmark / Proof
-1. Production WAL & Crash Recovery,5–7 hrs,"CRC32 checksums, uint64_t seq_num, torn-tail truncation, configurable NO_SYNC / FSYNC modes",Corrupted/truncated WAL tests pass; benchmark durability cost (NO_SYNC vs. FSYNC)
-2. Arena Allocator & SkipList MemTable,6–8 hrs,"Contiguous 4 KB–64 KB Arena allocator, single-threaded SkipList replacing std::map, byte-size flush threshold",Faster fillrandom via reduced malloc overhead; zero leaks under ASan
-"3. Block-Based SSTables, Index & Bloom Filters",8–10 hrs,"4 KB checksummed Data Blocks, sparse Index Block (binary search), block/table Bloom filters, Footer, LRU Block Cache",Massive speedup on readrandom and readmissing (10x–100x over your v0 baseline)
-4. K-Way Merge Iterator & Scan(),6–8 hrs,"Unified Iterator (Seek/Next/Valid) over MemTable + SSTables, min-heap merge by (key ASC, seq DESC), tombstone skipping","Scan(start, end) matches a std::map oracle across mixed writes/overwrites/deletes"
-5. Synchronous Leveled Compaction & MANIFEST,8–10 hrs,"L0 → L1 → LN levels, disjoint key ranges in L1+, K-way merge compaction, bottom-level tombstone GC, atomic MANIFEST",Disk usage stabilizes under heavy overwrites/deletes; crash mid-compaction leaves DB intact
-"6. Fuzzing, Sanitizers & Benchmark Report",4–6 hrs,"100k-op randomized differential fuzzer (std::map oracle), ASan/UBSan clean pass, full BENCHMARKS.md + charts","End-to-end table comparing v0 → M5 across throughput, p50/p99, and W/R/S amplification"
+# MiniLSM development status
+
+The engine runs on one calling thread. M1–M5 describe the features in this checkout. Performance measurements apply to the workload and revision shown in each report.
+
+| Milestone | Delivered | Evidence |
+|---|---|---|
+| M1 · Logging and recovery | CRC32C records, WAL replay, POSIX file operations and three sync modes | [Recovery](RECOVERY.md), [file tests](../tests/writable_file_test.cpp) |
+| M2 · Allocation | Standalone aligned Arena with bulk reset. The MemTable still uses `std::map`. | [Allocator](../include/minilsm/arena.h), [measurements](BENCHMARKS.md) |
+| M3 · Table format and reads | Checksummed blocks, sparse index, Bloom filters and shared LRU cache | [File format](FILE_FORMAT.md), [table tests](../tests/ss_table_test.cpp) |
+| M4 · Range scans | Ordered iterators, heap merge, version resolution and half-open scans | [Architecture](ARCHITECTURE.md), [scan tests](../tests/scan_test.cpp) |
+| M5 · Leveled compaction | MANIFEST publication, overlap planning, tombstone retention and synchronous scheduling | [Compaction](COMPACTION.md), [benchmarks](M5_BENCHMARKS.md) |
+
+## M6 · Reliability and performance validation
+
+Planned work remains single-threaded.
+
+- Run at least 100,000 seeded mixed operations against a `std::map` reference. Check point lookups and ordered scans across flushes, compactions and restarts. Preserve failing seeds and operation traces.
+- Resolve WAL replay ambiguity between clean EOF, incomplete tails and corruption. Check write-side record lengths and sequence exhaustion.
+- Exercise failures around sync, rename, publication and WAL truncation. Verify recoverable values and deletions after reopening and appending again.
+- Run the sanitizer and Release suites. Document larger-than-cache results, amplification, tail latency and the limits of the recovery tests.
+
+Concurrent readers, background maintenance and snapshot management remain outside this scope.

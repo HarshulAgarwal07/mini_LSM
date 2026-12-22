@@ -1,6 +1,8 @@
 #pragma once
 
 #include<crc32c/crc32c.h>
+#include "minilsm/manifest.h"
+#include "minilsm/compaction.h"
 #include "minilsm/entry.h"
 #include "minilsm/writable_file.h"
 #include "minilsm/record_codec.h"
@@ -11,7 +13,9 @@
 #include <memory>
 #include <utility>
 #include <charconv>
-#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <cstdio>
 #include<cstring>
 #include<fstream>
 #include<string>
@@ -29,23 +33,123 @@ enum class SyncMode{
     FULL
 };
 
+enum class CompactionMode { AUTOMATIC, MANUAL };
+
 class MiniLSM{
     std::map<std::string, Entry> memtable_;
     std::string wal_path_;
     WritableFile wal_;
     BlockCache block_cache_;
-    std::vector<SSTableReader> sstables_;
+    Manifest manifest_;
+    std::unordered_map<uint64_t, SSTableReader> sstables_;
     uint64_t next_seq_ = 1;
     SyncMode sync_mode_;
+    CompactionMode compaction_mode_;
     bool write_failed_ = false;
-    std::optional<uint64_t> next_sst_id_ = 0;  // Empty when IDs are exhausted.
     static constexpr size_t FLUSH_THRESHOLD = 1000;
 
-    void AdvanceSstId(uint64_t id) {
-        if (id == UINT64_MAX) {
-            next_sst_id_.reset();
-        } else {
-            next_sst_id_ = id + 1;
+    void PublishManifest(Manifest next) {
+        CheckWritable();
+        try {
+            next.Publish(sync_mode_ != SyncMode::NONE);
+            manifest_ = std::move(next);
+        } catch (...) {
+            // A failed directory sync can leave the new name visible. Never roll back.
+            write_failed_ = true;
+            throw;
+        }
+    }
+
+    static std::string TableName(uint64_t id) {
+        return "sst_" + std::to_string(id) + ".db";
+    }
+
+    // Only canonical database names are eligible for cleanup.
+    static bool ParseTableName(const std::string& name, uint64_t& id, bool& temporary) {
+        if (name.rfind("sst_", 0) != 0) return false;
+        const auto suffix = name.find('.', 4);
+        if (suffix == std::string::npos || suffix == 4) return false;
+        temporary = name.compare(suffix, std::string::npos, ".db.tmp") == 0;
+        if (!temporary && name.compare(suffix, std::string::npos, ".db") != 0) return false;
+        const char* end = name.data() + suffix;
+        const auto result = std::from_chars(name.data() + 4, end, id);
+        if (result.ptr != end) return false;
+        if (result.ec != std::errc{}) throw std::overflow_error("SSTable ID out of range: " + name);
+        return true;
+    }
+
+    void RecoverTables() {
+        namespace fs = std::filesystem;
+        if (fs::is_symlink(fs::symlink_status(wal_path_)) && !fs::exists(wal_path_)) {
+            throw std::logic_error("Dangling WAL symlink");
+        }
+        const auto wal = fs::weakly_canonical(fs::absolute(wal_path_));
+        const auto wal_name = wal.filename().string();
+        uint64_t id;
+        bool temporary;
+        if (wal.parent_path() == fs::current_path() &&
+            (wal_name == "MANIFEST" || wal_name == "MANIFEST.tmp" ||
+             ParseTableName(wal_name, id, temporary))) {
+            throw std::logic_error("WAL conflicts with reserved database name");
+        }
+
+        const bool has_wal = fs::exists(wal);
+        bool has_manifest = false;
+        std::vector<fs::path> temporary_files;
+        std::unordered_map<uint64_t, fs::path> tables;
+        for (const auto& entry : fs::directory_iterator(".")) {
+            const auto name = entry.path().filename().string();
+            const bool metadata = name == "MANIFEST" || name == "MANIFEST.tmp";
+            if (!metadata && !ParseTableName(name, id, temporary)) continue;
+            if (!fs::is_regular_file(entry.symlink_status())) {
+                throw std::runtime_error("Invalid database file: " + name);
+            }
+            if (has_wal && fs::equivalent(entry.path(), wal)) {
+                throw std::logic_error("WAL aliases a database file");
+            }
+            if (name == "MANIFEST") {
+                has_manifest = true;
+            } else if (metadata || temporary) {
+                temporary_files.push_back(entry.path());
+            } else if (!tables.emplace(id, entry.path()).second) {
+                throw std::runtime_error("Duplicate SSTable ID");
+            }
+        }
+
+        if (!has_manifest && !tables.empty()) {
+            throw std::runtime_error("SSTables found without MANIFEST");
+        }
+        if (has_manifest) {
+            manifest_ = Manifest::Load();
+            if (manifest_.next_seq == 0) throw std::runtime_error("Invalid manifest sequence");
+            for (const auto& level : manifest_.levels) {
+                for (const auto& table : level) {
+                    const auto table_id = table.sstable_id;
+                    const auto name = TableName(table_id);
+                    const auto found = tables.find(table_id);
+                    if (found == tables.end() || found->second.filename() != name ||
+                        fs::file_size(name) != table.table_size) {
+                        throw std::runtime_error("Missing or mismatched SSTable: " + name);
+                    }
+                    if (manifest_.next_sst_id && table_id >= *manifest_.next_sst_id) {
+                        throw std::runtime_error("Invalid next SSTable ID");
+                    }
+                    auto reader = sstables_.try_emplace(table_id, name, table_id, block_cache_).first;
+                    if (reader->second.MaxSeq() >= manifest_.next_seq) {
+                        throw std::runtime_error("Manifest sequence behind SSTable: " + name);
+                    }
+                    tables.erase(found);
+                }
+            }
+            // A prior rename may have succeeded before its directory sync failed.
+            if (sync_mode_ != SyncMode::NONE) WritableFile::SyncDir(".");
+        }
+
+        // No recovery files are removed until all live readers have been validated.
+        for (const auto& path : temporary_files) fs::remove(path);
+        if (!has_manifest) manifest_.Publish(sync_mode_ != SyncMode::NONE);
+        for (const auto& [table_id, path] : tables) {
+            if (path.filename() == TableName(table_id)) fs::remove(path);
         }
     }
 
@@ -58,8 +162,11 @@ class MiniLSM{
     public:
 
     explicit MiniLSM(SyncMode mode = SyncMode::NONE,
-                     std::size_t cache_bytes = BlockCache::DEFAULT_CAPACITY)
-        : block_cache_(cache_bytes), sync_mode_(mode) {}
+                     std::size_t cache_bytes = BlockCache::DEFAULT_CAPACITY,
+                     CompactionMode compaction_mode = CompactionMode::AUTOMATIC)
+        : block_cache_(cache_bytes), sync_mode_(mode), compaction_mode_(compaction_mode) {}
+
+    bool NeedsReopen() const noexcept { return write_failed_; }
 
     BlockCache::Stats CacheStats() const { return block_cache_.GetStats(); }
 
@@ -109,8 +216,10 @@ class MiniLSM{
         // A failed recovery must never leave a writable instance.
         write_failed_ = true;
         uint64_t max_seq = 0;
-        //READ WAL
         wal_path_ = wal_path;
+        RecoverTables();
+
+        // Replay the WAL only after validating the published database state.
         std::ifstream in(wal_path_, std::ios::binary);
 
         uint8_t type;
@@ -158,52 +267,7 @@ class MiniLSM{
             WritableFile::SyncDir(parent.empty() ? "." : parent.string());
         }
 
-        namespace fs = std::filesystem;
-        std::vector<std::pair<uint64_t, std::string>> discovered;
-        std::vector<fs::path> abandoned;
-        for (const auto& entry : fs::directory_iterator(".")) {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind("sst_", 0) != 0 || !fs::is_regular_file(entry.symlink_status())) {
-                continue;
-            }
-
-            const auto suffix = name.find('.', 4);
-            if (suffix == std::string::npos || suffix == 4) continue;
-            const bool temporary = name.compare(suffix, std::string::npos, ".db.tmp") == 0;
-            if (!temporary && name.compare(suffix, std::string::npos, ".db") != 0) continue;
-
-            uint64_t id = 0;
-            const char* end = name.data() + suffix;
-            const auto result = std::from_chars(name.data() + 4, end, id);
-            if (result.ptr != end) continue;
-            if (result.ec != std::errc{}) {
-                throw std::overflow_error("SSTable ID out of range: " + name);
-            }
-            if (fs::equivalent(entry.path(), wal_path_)) {
-                throw std::logic_error("WAL conflicts with reserved SSTable name: " + name);
-            }
-            if (temporary) {
-                abandoned.push_back(entry.path());
-            } else {
-                discovered.emplace_back(id, name);
-            }
-        }
-
-        // The database directory has a single owner. Never publish partial files.
-        for (const auto& path : abandoned) fs::remove(path);
-
-        std::sort(discovered.begin(), discovered.end());
-        if (!discovered.empty()) AdvanceSstId(discovered.back().first);
-        std::optional<uint64_t> previous_id;
-        for (const auto& [id, name] : discovered) {
-            // Different filenames such as sst_1.db and sst_01.db can parse to one ID.
-            if (previous_id == id) throw std::runtime_error("Duplicate SSTable ID");
-            previous_id = id;
-            sstables_.emplace_back(name, id, block_cache_);
-            max_seq = std::max(max_seq, sstables_.back().MaxSeq());
-        }
-
-        next_seq_ = max_seq + 1;
+        next_seq_ = std::max(manifest_.next_seq, max_seq + 1);
         write_failed_ = false;
     }
 
@@ -219,13 +283,28 @@ class MiniLSM{
             }
         }
 
-        //Scan in SSTables
-        for(auto it = sstables_.rbegin(); it!=sstables_.rend(); it++){
-            auto result = it->Get(key, val_out);
-            if(result == LookupResult::FOUND)
-                return true;
-            else if(result == LookupResult::DELETED)
-                return false;
+        if (manifest_.levels.empty()) return false;
+
+        // L0 ranges may overlap. Search newest first.
+        const auto& level0 = manifest_.levels.front();
+        for (auto table = level0.rbegin(); table != level0.rend(); ++table) {
+            if (key < table->min_key || key > table->max_key) continue;
+            const auto result = sstables_.at(table->sstable_id).Get(key, val_out);
+            if (result != LookupResult::NOT_FOUND) return result == LookupResult::FOUND;
+        }
+
+        // L1+ ranges are sorted and disjoint within each level.
+        for (std::size_t i = 1; i < manifest_.levels.size(); ++i) {
+            const auto& level = manifest_.levels[i];
+            const auto table = std::lower_bound(
+                level.begin(), level.end(), key,
+                [](const SSTableMeta& meta, const std::string& target) {
+                    return meta.max_key < target;
+                });
+            if (table == level.end() || key < table->min_key) continue;
+
+            const auto result = sstables_.at(table->sstable_id).Get(key, val_out);
+            if (result != LookupResult::NOT_FOUND) return result == LookupResult::FOUND;
         }
         return false;
     }
@@ -240,11 +319,29 @@ Scan(const std::string& start,
         return result;
 
     std::vector<std::unique_ptr<Iterator>> children;
-    children.reserve(sstables_.size() + 1);
-
     children.push_back(std::make_unique<MemTableIterator>(memtable_));
-    for(auto it = sstables_.rbegin(); it != sstables_.rend(); it++){
-        children.push_back(std::make_unique<SSTableIterator>(*it));
+    auto add_table = [&](const SSTableMeta& table) {
+        auto& reader = sstables_.at(table.sstable_id);
+        children.push_back(std::make_unique<SSTableIterator>(reader));
+    };
+
+    if (!manifest_.levels.empty()) {
+        const auto& l0 = manifest_.levels.front();
+        for (auto table = l0.rbegin(); table != l0.rend(); ++table) {
+            if (table->max_key >= start && table->min_key < end) add_table(*table);
+        }
+    }
+
+    for (std::size_t i = 1; i < manifest_.levels.size(); ++i) {
+        const auto& level = manifest_.levels[i];
+        auto table = std::lower_bound(
+            level.begin(), level.end(), start,
+            [](const SSTableMeta& meta, const std::string& target) {
+                return meta.max_key < target;
+            });
+        for (; table != level.end() && table->min_key < end; ++table) {
+            add_table(*table);
+        }
     }
 
     MergingIterator merged(std::move(children));
@@ -265,14 +362,83 @@ Scan(const std::string& start,
     return result;
 }
 
+    // Compact the whole source level. The WAL and any unflushed mutations stay put.
+    void CompactLevel(std::size_t source_level) {
+        CheckWritable();
+        const auto plan = BuildCompactionPlan(manifest_, source_level);
+        if (plan.groups.empty()) return;
+
+        Manifest next = manifest_;
+        const auto destination = source_level + 1;
+        if (destination == next.levels.size()) next.levels.emplace_back();
+        auto& source = next.levels[source_level];
+        auto& dest = next.levels[destination];
+
+        std::unordered_set<uint64_t> obsolete;
+        std::vector<SSTableMeta> outputs;
+        std::vector<std::pair<uint64_t, std::string>> cleanup;
+        try {
+            for (const auto& group : plan.groups) {
+                if (group.IsTrivialMove()) continue;
+                auto merged = MergeCompactionGroup(manifest_, source_level, group, sstables_,
+                                                   next.next_sst_id, sync_mode_ != SyncMode::NONE);
+                next.next_sst_id = merged.next_sst_id;
+                for (auto& table : merged.tables) outputs.push_back(std::move(table));
+                obsolete.insert(group.source_ids.begin(), group.source_ids.end());
+                obsolete.insert(group.destination_ids.begin(), group.destination_ids.end());
+            }
+
+            // Every source left out of a merge is a trivial move. Keep its ID and reader.
+            dest.erase(std::remove_if(dest.begin(), dest.end(), [&](const SSTableMeta& table) {
+                return obsolete.count(table.sstable_id) != 0;
+            }), dest.end());
+            for (auto& table : source) {
+                if (!obsolete.count(table.sstable_id)) dest.push_back(std::move(table));
+            }
+            source.clear();
+
+            // Readers must be usable before the new MANIFEST can become visible.
+            for (auto& table : outputs) {
+                const auto id = table.sstable_id;
+                if (!sstables_.try_emplace(id, TableName(id), id, block_cache_).second) {
+                    throw std::runtime_error("Duplicate compaction output ID");
+                }
+                dest.push_back(std::move(table));
+            }
+            std::sort(dest.begin(), dest.end(), [](const SSTableMeta& a, const SSTableMeta& b) {
+                return a.min_key < b.min_key;
+            });
+            for (std::size_t i = 1; i < dest.size(); ++i) {
+                if (dest[i - 1].max_key >= dest[i].min_key) {
+                    throw std::logic_error("Overlapping compaction outputs");
+                }
+            }
+            for (auto id : obsolete) cleanup.emplace_back(id, TableName(id));
+            PublishManifest(std::move(next));
+        } catch (...) {
+            // Orphan outputs can occupy the next file ID. Reopen before writing again.
+            // A rename may already have succeeded, so leave both file sets intact.
+            write_failed_ = true;
+            throw;
+        }
+
+        // Publication committed. A failed unlink can be retried during recovery.
+        for (const auto& [id, name] : cleanup) {
+            sstables_.erase(id);
+            if (::unlink(name.c_str()) != 0 && errno != ENOENT) {
+                std::fprintf(stderr, "MiniLSM: failed to remove %s (errno %d)\n", name.c_str(), errno);
+            }
+        }
+    }
+
     void Flush(){
         CheckWritable();
         if(memtable_.empty())   return;
 
         try{
-            if (!next_sst_id_) throw std::overflow_error("SSTable IDs exhausted");
-            const uint64_t id = *next_sst_id_;
-            const std::string sst_name = "sst_" + std::to_string(id) + ".db";
+            if (!manifest_.next_sst_id) throw std::overflow_error("SSTable IDs exhausted");
+            const uint64_t id = *manifest_.next_sst_id;
+            const std::string sst_name = TableName(id);
             const std::string tmp_sst_name = sst_name + ".tmp";
 
             WritableFile sst;
@@ -291,18 +457,41 @@ Scan(const std::string& start,
             if(sync_mode_ != SyncMode::NONE)
                 WritableFile::SyncDir(".");
 
-            // Validate the new table metadata before discarding the WAL.
-            sstables_.emplace_back(sst_name, id, block_cache_);
+            if (!sstables_.try_emplace(id, sst_name, id, block_cache_).second) {
+                throw std::runtime_error("Duplicate SSTable ID");
+            }
+            Manifest next = manifest_;
+            if (next.levels.empty()) next.levels.emplace_back();
+            next.levels.front().push_back({id, memtable_.begin()->first, memtable_.rbegin()->first,
+                                           std::filesystem::file_size(sst_name)});
+            next.next_seq = next_seq_;
+            if (id == UINT64_MAX) next.next_sst_id.reset();
+            else next.next_sst_id = id + 1;
+            PublishManifest(std::move(next));
+
             wal_.Truncate();
             if(sync_mode_ != SyncMode::NONE)
                 wal_.SyncFile();
 
-            AdvanceSstId(id);
             memtable_.clear();
         }
         catch(...){
             write_failed_ = true;
             throw;
+        }
+
+        // Flush has committed. Never make callers retry a successful mutation
+        // because subsequent maintenance failed.
+        if (compaction_mode_ == CompactionMode::AUTOMATIC) {
+            try {
+                if (auto level = PickCompactionLevel(manifest_)) CompactLevel(*level);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "MiniLSM: flush committed, automatic compaction failed: %s%s\n",
+                             error.what(), NeedsReopen() ? " (reopen before writing)" : "");
+            } catch (...) {
+                std::fprintf(stderr, "MiniLSM: flush committed, automatic compaction failed%s\n",
+                             NeedsReopen() ? " (reopen before writing)" : "");
+            }
         }
     }
 };

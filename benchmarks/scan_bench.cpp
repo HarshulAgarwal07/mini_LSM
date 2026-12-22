@@ -58,9 +58,11 @@ void Measure(MiniLSM& db, const std::vector<Row>& rows, int width, int scans) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string mode = argc == 2 ? argv[1] : "";
-    if (mode != "distinct" && mode != "single" && mode != "overlap") {
-        std::cerr << "Usage: scan_bench distinct|single|overlap\n";
+    const std::string mode = argc >= 2 ? argv[1] : "";
+    const std::string policy = argc == 3 ? argv[2] : "manual";
+    if (argc > 3 || (mode != "distinct" && mode != "single" && mode != "overlap") ||
+        (policy != "manual" && policy != "auto" && policy != "drain")) {
+        std::cerr << "Usage: scan_bench distinct|single|overlap [manual|auto|drain]\n";
         return 2;
     }
     if (!std::filesystem::is_empty(".")) {
@@ -68,7 +70,9 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    MiniLSM db(SyncMode::NONE);
+    // Preserve the M4 benchmark's one- and ten-table layouts.
+    MiniLSM db(SyncMode::NONE, BlockCache::DEFAULT_CAPACITY,
+               policy == "manual" ? CompactionMode::MANUAL : CompactionMode::AUTOMATIC);
     db.Open("scan.log");
     const int count = mode == "distinct" ? 10 * TABLE_SIZE : TABLE_SIZE;
     // One extra key gives the exclusive upper bound for a full scan.
@@ -92,9 +96,15 @@ int main(int argc, char** argv) {
             }
         }
     }
-    const int tables = mode == "single" ? 1 : 10;
+    if (db.NeedsReopen()) throw std::runtime_error("Maintenance failed");
+    if (policy == "drain") db.CompactLevel(0);
+    const auto manifest = Manifest::Load();
+    std::size_t tables = 0;
+    for (const auto& level : manifest.levels) tables += level.size();
     if (std::filesystem::file_size("scan.log") != 0 ||
-        std::distance(std::filesystem::directory_iterator("."), std::filesystem::directory_iterator{}) != tables + 1)
+        (policy == "manual" && tables != (mode == "single" ? 1U : 10U)) ||
+        std::distance(std::filesystem::directory_iterator("."), std::filesystem::directory_iterator{}) !=
+            static_cast<std::ptrdiff_t>(tables + 2))
         throw std::runtime_error("Unexpected flush layout");
 
     std::cout << std::fixed << std::setprecision(3)

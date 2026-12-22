@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 
+constexpr std::size_t RECORD_HEADER_SIZE = 21;
 constexpr uint32_t MAX_KEY_SIZE = 64 * 1024 * 1024; //64MB
 constexpr uint32_t MAX_VAL_SIZE = 64 * 1024 * 1024;
 
@@ -21,7 +22,7 @@ inline std::string EncodeRecord( uint8_t type,
 
     const uint32_t key_len = static_cast<uint32_t>(key.size());
     const uint32_t val_len = static_cast<uint32_t>(val.size());
-    const size_t total_size = 21 + key_len + val_len; //4 byte crc, 1 byte type, 8 byte seq_num, 4 bytes each key_len and val_len;
+    const size_t total_size = RECORD_HEADER_SIZE + key_len + val_len; //4 byte crc, 1 byte type, 8 byte seq_num, 4 bytes each key_len and val_len;
 
     std::string buf;
     buf.reserve(total_size);
@@ -89,7 +90,7 @@ inline bool DecodeRecord(
 ) {
     if (data.empty()) return false;
 
-    constexpr std::size_t HEADER_SIZE = 21;
+    constexpr std::size_t HEADER_SIZE = RECORD_HEADER_SIZE;
     if (data.size() < HEADER_SIZE) {
         throw std::runtime_error("Truncated record header");
     }

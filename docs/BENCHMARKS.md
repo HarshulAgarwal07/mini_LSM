@@ -1,5 +1,7 @@
 # MiniLSM benchmarks
 
+For the current leveled engine, start with the [compaction report](M5_BENCHMARKS.md). Earlier sections record measurements made at each milestone. Their file layouts and scheduling behavior differ from the current defaults.
+
 ## Milestone 1 | 2026-12-16
 
 Single-threaded on Intel Core i5-1135G7, Ubuntu 26.04 under WSL2, Linux
@@ -69,8 +71,8 @@ are microseconds **per batch of 1,000 requests**. Release measures one
 |---|---|---:|---:|---:|---:|---:|---:|
 | 100 B | Heap | 61.706 | 33.931 | 13.542 | 51.157 | 11.450 | 39.904 |
 | 100 B | Arena | 179.152 | 168.036 | 4.435 | 20.118 | 0.321 | 0.852 |
-| 16?256 B, aligned to 8 | Heap | 55.670 | 31.733 | 16.176 | 35.695 | 13.798 | 26.913 |
-| 16?256 B, aligned to 8 | Arena | 141.537 | 129.131 | 6.069 | 15.838 | 0.665 | 1.822 |
+| 16-256 B, aligned to 8 | Heap | 55.670 | 31.733 | 16.176 | 35.695 | 13.798 | 26.913 |
+| 16-256 B, aligned to 8 | Arena | 141.537 | 129.131 | 6.069 | 15.838 | 0.665 | 1.822 |
 | 8 KiB | Heap | 0.717 | 0.651 | 1298.228 | 2646.307 | 121.291 | 358.074 |
 | 8 KiB | Arena | 0.720 | 0.655 | 1263.520 | 2599.830 | 120.903 | 368.871 |
 
@@ -86,7 +88,7 @@ paths released 1,000 blocks.
 | Request | Payload B | Alignment padding B | Unused capacity B | Arena capacity B | Payload / capacity |
 |---|---:|---:|---:|---:|---:|
 | 100 B | 100,000 | 0 | 2,400 | 102,400 | 97.66% |
-| 16?256 B, aligned to 8 | 137,457 | 3,570 | 6,429 | 147,456 | 93.22% |
+| 16-256 B, aligned to 8 | 137,457 | 3,570 | 6,429 | 147,456 | 93.22% |
 | 8 KiB | 8,192,000 | 0 | 0 | 8,192,000 | 100.00% |
 
 These figures come from the requested sizes, `UsedBytes()` (payload plus
@@ -350,3 +352,16 @@ for r in {0..8}; do
     done
 done
 ```
+
+## M5.10 | Synchronous leveled compaction | 2026-12-22
+
+The [M5 benchmark report](M5_BENCHMARKS.md) covers 97 Release processes,
+including a million-key database, paired runs with scheduling disabled and
+enabled, write stalls, amplification, tombstones, sync policies and the
+4/16/64 MiB output-size sweep. The report links to individual runs and
+includes reproduction commands.
+
+On the M4-style overlap workload, automatic scheduling reduced median scan
+time from 1,228 to 287 us. Explicitly merging the two remaining L0 files
+reduced it to 96 us. At 256,000 shuffled keys, median hit throughput rose
+4.05x while write throughput fell 7.25x.

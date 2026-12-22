@@ -1,74 +1,85 @@
 # MiniLSM
 
-A single-threaded C++17 LSM-tree storage engine for Linux. The executables
-run integrity tests and benchmarks. There is no interactive database shell.
+MiniLSM is a single-threaded, header-only C++17 key-value storage engine for Linux. It appends mutations to a write-ahead log, buffers updates in an ordered map and flushes sorted records to immutable SSTables. It supports point lookups, half-open range scans and synchronous leveled compaction.
 
-## Project layout
+**Status** — Experimental. Each key exposes its latest value. There are no transactions, snapshots, background workers or concurrent database handles. See [recovery guarantees and limitations](docs/RECOVERY.md) before storing data.
 
-| Directory | Contents |
-|---|---|
-| [include/minilsm/](include/minilsm/) | Header-only engine, file wrapper and standalone Arena |
-| [tests/](tests/) | Engine integrity, file fault injection and Arena tests |
-| [benchmarks/](benchmarks/) | Engine and standalone Arena benchmarks |
-| [docs/](docs/) | [Roadmap](docs/ROADMAP.md), recovery notes and benchmark results |
-| `build/` | Local CMake output and isolated test data |
+## Example
+
+Use a dedicated working directory for each database. The engine stores `MANIFEST` and `sst_*.db` in the **current working directory**, even when the WAL path points elsewhere. Keep the directory and WAL together across restarts.
+
+```cpp
+#include "minilsm/mini_lsm.h"
+#include <string>
+
+int main() {
+    MiniLSM db(SyncMode::FULL);
+    db.Open("wal.log");
+    db.Put("apple", "red");
+    db.Put("pear", "green");
+    db.Flush();
+
+    db.Delete("apple");
+    std::string value;
+    const bool found = db.Get("apple", value);   // false
+    const auto rows = db.Scan("apple", "plum");  // pear, green
+    return !found && rows.size() == 1 ? 0 : 1;
+}
+```
+
+The include directory is `include/`. Applications link against Google CRC32C. The supplied executables run tests and benchmarks.
 
 ## Build and test
 
-In Ubuntu (WSL2), install Git, CMake, Ninja, Clang, and the Clang sanitizer
-runtime. CMake fetches Google CRC32C on the first configure.
+From the checkout root on Ubuntu or WSL2, use Git, CMake 3.21 or newer, Ninja, Clang and the Clang sanitizer runtime. The first configure fetches Google CRC32C at the revision pinned in [CMakeLists.txt](CMakeLists.txt).
 
 ```bash
-cd ~/projects/mini_LSM
 cmake --preset debug
 cmake --build --preset debug
-ctest --preset debug -V
-```
+ctest --preset debug --output-on-failure
 
-Debug enables ASan and UBSan. Use CTest because the integrity tests delete
-matching database files in their working directory.
-
-## Block cache
-
-Each database shares a 4 MiB LRU cache across its immutable SSTables.
-Pass the byte budget as the second constructor argument, e.g.
-`MiniLSM db(SyncMode::STANDARD, 65536);`. Zero disables caching.
-`db.CacheStats()` returns cumulative hits, misses, evictions and current
-serialized block bytes. The budget excludes container and allocator overhead.
-Oversized blocks bypass the cache. Each numeric SSTable ID must be unique.
-
-## Benchmark
-
-```bash
 cmake --preset release
 cmake --build --preset release
-bench="$PWD/build/release/bench"
-for mode in NONE STANDARD FULL; do
-    run=$(mktemp -d) || break
-    (cd "$run" && "$bench" "$mode") || break
-done
+ctest --preset release --output-on-failure
 ```
 
-Each run needs an empty directory and leaves its database there. See
-[BENCHMARKS.md](docs/BENCHMARKS.md) for workload settings and results.
-See [M1.md](docs/M1.md) for a step-by-step recovery example.
+Debug enables AddressSanitizer and UndefinedBehaviorSanitizer. **Run tests through CTest.** The integrity executable removes matching database files in its working directory.
 
-The engine benchmark accepts an optional cache size in bytes after the mode,
-e.g. `"$bench" NONE 0` in an empty directory.
+## How the engine works
 
-## Range scans
+| Operation | Behavior |
+|---|---|
+| `Put` / `Delete` | Append a WAL record, update the MemTable and flush at 1,000 distinct keys. A deletion stores a tombstone. |
+| `Get` | Check memory, overlapping L0 tables newest first, then at most one candidate per deeper level. |
+| `Scan(start, end)` | Merge sorted iterators, resolve versions and return an owning vector of live pairs in `[start, end)`. |
+| `Flush` | Build a new L0 file, publish the file set through the MANIFEST, then truncate the WAL. |
+| `CompactLevel(i)` | Move or merge level i into level i + 1. Automatic scheduling runs at most one job after a nonempty flush. |
 
-`db.Scan(start, end)` returns an owning vector of live key-value pairs in
-ascending key order over `[start, end)`. Equal or reversed bounds return an
-empty vector. Scans bypass the point cache. Results occupy memory proportional
-to the returned data.
+The constructor defaults to `SyncMode::NONE`, a 4 MiB point cache and `CompactionMode::AUTOMATIC`. Choose `STANDARD` for synchronized flushes and compactions or `FULL` to also sync each WAL mutation. A zero cache budget disables caching. See [architecture](docs/ARCHITECTURE.md), [file formats](docs/FILE_FORMAT.md) and [compaction](docs/COMPACTION.md).
 
-After the Release build, run the verified range workloads in fresh directories.
+## Performance
+
+On 256,000 shuffled unique keys with 1,024-byte values, automatic compaction improved point lookup throughput while increasing synchronous write costs.
+
+| Median rate | Scheduling disabled | Automatic |
+|---|---:|---:|
+| Successful lookups/s | 47,549 | 192,382 |
+| Mutations/s | 199,855 | 27,567 |
+
+Three Release runs per policy on an i5-1135G7, WSL2 ext4, warm Linux page cache, 4 MiB engine cache and `NONE` sync. These measurements include foreground maintenance. The [compaction report](docs/M5_BENCHMARKS.md) covers latency, amplification, other workloads and raw data. [Benchmark history](docs/BENCHMARKS.md) records the earlier controls.
+
+Run each benchmark in a fresh, empty directory. From the checkout root after a Release build, use the following for a point workload and an overlapping scan workload.
 
 ```bash
-scan="$PWD/build/release/scan_bench"
-for layout in distinct single overlap; do
-    run=$(mktemp -d) || break
-    (cd "$run" && "$scan" "$layout") || break
-done
+root="$PWD"
+run=$(mktemp -d "$root/build/point.XXXXXX") && (cd "$run" && "$root/build/release/bench" NONE 4194304)
+run=$(mktemp -d "$root/build/scan.XXXXXX") && (cd "$run" && "$root/build/release/scan_bench" overlap)
 ```
+
+The examples leave their databases in the generated directories under `build/`. The point benchmark accepts `NONE`, `STANDARD` or `FULL` and an optional cache size in bytes. Scan layouts are `distinct`, `single` and `overlap`. The scan harness defaults to `manual` scheduling and also accepts `auto` or `drain` as its second argument.
+
+## Repository
+
+- [Engine headers](include/minilsm/) and [test suites](tests/)
+- [Benchmark harnesses](benchmarks/) and [measurement data](docs/m5/)
+- [Milestones and remaining reliability work](docs/ROADMAP.md)

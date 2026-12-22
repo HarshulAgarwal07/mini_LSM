@@ -105,6 +105,14 @@ public:
         }
     }
 
+    // Replace the previous MANIFEST atomically. SSTables still use RenameNoReplace.
+    static void RenameReplace(const std::string& from, const std::string& to) {
+        if (::rename(from.c_str(), to.c_str()) == -1) {
+            const int err = errno;
+            throw std::system_error(err, std::generic_category(), "Failed to replace " + to);
+        }
+    }
+
     // Persist directory entries independently of any open SST file.
     static void SyncDir(const std::string& directory) {
         WritableFile dir;
